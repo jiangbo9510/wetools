@@ -91,7 +91,7 @@
 "screenshot.scrollingStart" = "Start Scrolling";
 "screenshot.scrollingResume" = "Resume Scrolling";
 "screenshot.scrollingStop" = "Stop Scrolling";
-"screenshot.scrollingReadyHint" = "Start, then scroll slowly up or down inside the selection. Keep one direction for each capture.";
+"screenshot.scrollingReadyHint" = "Start, place the pointer inside the selection, and scroll down slowly. Click stop when finished.";
 "screenshot.scrollingTooFastFailed" = "Scrolling was too fast and adjacent frames did not overlap enough. The scrolling screenshot failed; restart and scroll more slowly.";
 "screenshot.scrollingDirectionChanged" = "Keep one scrolling direction during each capture. Reverse scrolling was detected, so this capture ended; restart to try again.";
 "screenshot.scrollingSlowWarning" = "Please scroll more slowly. Continuing at this speed may miss content.";
@@ -121,7 +121,6 @@
 "screenshot.scrollingLowTextureWarning" = "The selected content has very little texture. Capture will continue, but the result may need manual inspection.";
 "screenshot.scrollingMixedContent" = "This area contains fixed content such as a sidebar or toolbar. Select only the scrolling content and try again.";
 "screenshot.scrollingProbing" = "Checking whether this area supports scrolling screenshots…";
-"screenshot.scrollingFrameCount" = "%d frames stitched";
 "screenshot.edit" = "Edit screenshot";
 "screenshot.zoomIn" = "Zoom in";
 "screenshot.zoomOut" = "Zoom out";
@@ -149,9 +148,10 @@
 "screenshot.tagText" = "Tag Text";
 
 "clipboard.history" = "History";
-"clipboard.search" = "Search clipboard history";
 "clipboard.empty" = "No clipboard history yet";
 "clipboard.clearAll" = "Clear History";
+"clipboard.previousPage" = "Previous Page";
+"clipboard.nextPage" = "Next Page";
 "clipboard.image" = "Image";
 
 "llm.action" = "Action";

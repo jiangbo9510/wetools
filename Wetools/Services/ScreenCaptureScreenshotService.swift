@@ -7,6 +7,7 @@ enum ScreenCaptureScreenshotError: LocalizedError {
     case unsupportedOS
     case displayNotFound
     case emptyCaptureRect
+    case captureTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +17,8 @@ enum ScreenCaptureScreenshotError: LocalizedError {
             return "Unable to find the display to capture."
         case .emptyCaptureRect:
             return "The selected screenshot area is empty."
+        case .captureTimedOut:
+            return "ScreenCaptureKit did not deliver a frame in time."
         }
     }
 }
@@ -34,7 +37,71 @@ final class ScreenCaptureScreenshotService {
         return try await captureUsingScreenCaptureKit(screen: screen, rect: rect)
     }
 
+    func captureAreaWithBackground(on screen: NSScreen, rect: NSRect) async throws -> (NSImage, NSImage) {
+        let screenImage = try await captureFullScreen(on: screen)
+        let selection = rect.intersection(screen.frame)
+        var proposedRect = CGRect(origin: .zero, size: screenImage.size)
+        guard let fullImage = screenImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil),
+              let crop = Self.pixelCrop(
+                selection: selection,
+                display: screen.frame,
+                pixelSize: CGSize(width: fullImage.width, height: fullImage.height)
+              ),
+              let selectionImage = fullImage.cropping(to: crop) else {
+            throw ScreenCaptureScreenshotError.emptyCaptureRect
+        }
+        return (NSImage(cgImage: selectionImage, size: selection.size), screenImage)
+    }
+
+    nonisolated static func pixelCrop(selection: CGRect, display: CGRect, pixelSize: CGSize) -> CGRect? {
+        let rect = selection.intersection(display)
+        guard !rect.isEmpty, pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+        let scaleX = pixelSize.width / display.width
+        let scaleY = pixelSize.height / display.height
+        return CGRect(
+            x: (rect.minX - display.minX) * scaleX,
+            y: (display.maxY - rect.maxY) * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        ).integral.intersection(CGRect(origin: .zero, size: pixelSize))
+    }
+
+    func startAreaStream(on screen: NSScreen, rect: NSRect) async throws -> ScreenCaptureRegionStream {
+        let components = try await captureComponents(screen: screen, rect: rect, queueDepth: 3)
+        components.configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        let receiver = ScreenCaptureRegionStream(
+            filter: components.filter,
+            configuration: components.configuration
+        )
+        try await receiver.start()
+        return receiver
+    }
+
     private func captureUsingScreenCaptureKit(screen: NSScreen, rect: NSRect) async throws -> NSImage {
+        let components = try await captureComponents(screen: screen, rect: rect, queueDepth: 1)
+        let configuration = components.configuration
+
+        let cgImage: CGImage
+        if #available(macOS 14.0, *) {
+            configuration.captureResolution = .best
+            cgImage = try await SCScreenshotManager.captureImage(
+                contentFilter: components.filter,
+                configuration: configuration
+            )
+        } else {
+            cgImage = try await SCStreamSingleFrameCapture.capture(
+                filter: components.filter,
+                configuration: configuration
+            )
+        }
+        return NSImage(cgImage: cgImage, size: components.captureRect.size)
+    }
+
+    private func captureComponents(
+        screen: NSScreen,
+        rect: NSRect,
+        queueDepth: Int
+    ) async throws -> (filter: SCContentFilter, configuration: SCStreamConfiguration, captureRect: NSRect) {
         guard let displayID = screen.displayID else {
             throw ScreenCaptureScreenshotError.displayNotFound
         }
@@ -56,7 +123,9 @@ final class ScreenCaptureScreenshotService {
         if let currentApplication {
             filter = SCContentFilter(display: display, excludingApplications: [currentApplication], exceptingWindows: [])
         } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            filter = SCContentFilter(display: display, excludingWindows: content.windows.filter {
+                $0.owningApplication?.processID == currentPID
+            })
         }
         let configuration = SCStreamConfiguration()
         configuration.sourceRect = NSRect(
@@ -68,17 +137,95 @@ final class ScreenCaptureScreenshotService {
         configuration.width = Int(captureRect.width * scale)
         configuration.height = Int(captureRect.height * scale)
         configuration.showsCursor = false
-        configuration.queueDepth = 1
+        configuration.queueDepth = queueDepth
         configuration.scalesToFit = false
+        return (filter, configuration, captureRect)
+    }
+}
 
-        let cgImage: CGImage
-        if #available(macOS 14.0, *) {
-            configuration.captureResolution = .best
-            cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        } else {
-            cgImage = try await SCStreamSingleFrameCapture.capture(filter: filter, configuration: configuration)
+final class ScreenCaptureRegionStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    struct Snapshot: @unchecked Sendable {
+        let image: CGImage
+        let sequence: Int
+        let capturedAt: TimeInterval
+    }
+
+    private let filter: SCContentFilter
+    private let configuration: SCStreamConfiguration
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let sampleQueue = DispatchQueue(label: "Wetools.ScrollingCapture.Stream", qos: .userInitiated)
+    private let lock = NSLock()
+    private var latestSnapshot: Snapshot?
+    private var stream: SCStream?
+
+    init(filter: SCContentFilter, configuration: SCStreamConfiguration) {
+        self.filter = filter
+        self.configuration = configuration
+    }
+
+    func start() async throws {
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        self.stream = stream
+        try await stream.startCapture()
+    }
+
+    func stop() async {
+        guard let stream else { return }
+        self.stream = nil
+        try? await stream.stopCapture()
+    }
+
+    func nextFrame(after sequence: Int? = nil, timeoutNanoseconds: UInt64 = 1_000_000_000) async throws -> Snapshot {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while !Task.isCancelled, DispatchTime.now().uptimeNanoseconds < deadline {
+            if let snapshot = snapshot(), sequence.map({ snapshot.sequence > $0 }) ?? true {
+                return snapshot
+            }
+            try await Task.sleep(nanoseconds: 16_000_000)
         }
-        return NSImage(cgImage: cgImage, size: captureRect.size)
+        try Task.checkCancellation()
+        throw ScreenCaptureScreenshotError.captureTimedOut
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              sampleBuffer.isValid,
+              isCompleteFrame(sampleBuffer),
+              let pixelBuffer = sampleBuffer.imageBuffer else { return }
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = context.createCGImage(image, from: image.extent) else { return }
+
+        lock.lock()
+        let nextSequence = (latestSnapshot?.sequence ?? 0) + 1
+        latestSnapshot = Snapshot(
+            image: cgImage,
+            sequence: nextSequence,
+            capturedAt: ProcessInfo.processInfo.systemUptime
+        )
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        NSLog("Scrolling ScreenCaptureKit stream stopped: %@", error.localizedDescription)
+    }
+
+    private func snapshot() -> Snapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestSnapshot
+    }
+
+    private func isCompleteFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+        let statusRawValue = attachments.first?[.status] as? Int,
+        let status = SCFrameStatus(rawValue: statusRawValue) else {
+            return true
+        }
+        return status == .complete
     }
 }
 

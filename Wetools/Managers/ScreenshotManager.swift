@@ -10,8 +10,9 @@ final class ScreenshotManager {
     private let localization: LocalizationManager
     private let providerStore: LLMProviderStore
     private let screenshotService = ScreenCaptureScreenshotService()
-    private lazy var scrollDriver = ScrollDriver(screenshotService: screenshotService)
-    private let imageStitcher = ImageStitcher()
+    private lazy var scrollingController = SnapzyScrollingCaptureController(
+        screenshotService: screenshotService
+    )
     private lazy var screenRecordingManager = ScreenRecordingManager(settings: settings)
     private let scrollingSession = ScrollingCaptureSession()
 
@@ -21,12 +22,8 @@ final class ScreenshotManager {
     private var scrollingPanel: NSPanel?
     private var captureOverlayWindow: ScreenshotCaptureOverlayWindow?
     private var scrollingTask: Task<Void, Never>?
-    private var scrollingPreviewTask: Task<Void, Never>?
     private var isFinishingScrollingCapture = false
-    private var scrollingFrames: [CGImage] = []
-    private var scrollingInjectedDisplacements: [Int] = []
-    private var scrollingStitchResult: ImageStitchResult?
-    private var scrollingCaptureSign = 0
+    private var scrollingResultImage: NSImage?
     private var recordingPanel: NSPanel?
     private var recordingCountdownWindow: NSPanel?
     private var recordingTimerWindow: NSPanel?
@@ -92,7 +89,7 @@ final class ScreenshotManager {
         panel.contentView = hostingView
         hostingView.layoutSubtreeIfNeeded()
         let fittingSize = hostingView.fittingSize
-        panel.setContentSize(NSSize(width: max(300, fittingSize.width), height: max(56, fittingSize.height)))
+        panel.setContentSize(fittingSize)
 
         let mouse = NSEvent.mouseLocation
         panel.setFrameOrigin(NSPoint(x: mouse.x - panel.frame.width / 2, y: mouse.y - 90))
@@ -104,7 +101,7 @@ final class ScreenshotManager {
     func startCaptureTool() {
         guard requestScreenCapturePermissionIfNeeded() else { return }
         installEscapeMonitors()
-        guard let screen = NSScreen.main else { return }
+        guard selectionWindow == nil, let screen = screenForPointer else { return }
         let window = ScreenshotSelectionWindow(screen: screen, localization: localization, showsModeSelector: true) { [weak self] mode, screen, rect, finishToClipboard in
             self?.finishSelectionWindow()
             guard let self, let screen, let rect else { return }
@@ -123,7 +120,7 @@ final class ScreenshotManager {
     func startAreaCapture() {
         guard requestScreenCapturePermissionIfNeeded() else { return }
         installEscapeMonitors()
-        guard let screen = NSScreen.main else { return }
+        guard selectionWindow == nil, let screen = screenForPointer else { return }
         let window = ScreenshotSelectionWindow(screen: screen, localization: localization) { [weak self] _, screen, rect, finishToClipboard in
             self?.finishSelectionWindow()
             guard let screen, let rect else { return }
@@ -152,7 +149,7 @@ final class ScreenshotManager {
     private func startScrollingCaptureSelection() {
         guard requestScreenCapturePermissionIfNeeded() else { return }
         installEscapeMonitors()
-        guard let screen = NSScreen.main else { return }
+        guard selectionWindow == nil, let screen = screenForPointer else { return }
         let window = ScreenshotSelectionWindow(screen: screen, localization: localization, initialMode: .scrolling) { [weak self] _, screen, rect, _ in
             self?.finishSelectionWindow()
             guard let self, let screen, let rect else { return }
@@ -164,7 +161,7 @@ final class ScreenshotManager {
     private func startRecordingSelection() {
         guard requestScreenCapturePermissionIfNeeded() else { return }
         installEscapeMonitors()
-        guard let screen = NSScreen.main else { return }
+        guard selectionWindow == nil, let screen = screenForPointer else { return }
         let window = ScreenshotSelectionWindow(screen: screen, localization: localization, initialMode: .recording) { [weak self] _, screen, rect, _ in
             self?.finishSelectionWindow()
             guard let self, let screen, let rect else { return }
@@ -245,10 +242,14 @@ final class ScreenshotManager {
         recordingPanel = panel
     }
 
+    private var screenForPointer: NSScreen? {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+    }
+
     private func showSelectionWindow(_ window: ScreenshotSelectionWindow) {
         selectionWindow = window
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }
 
@@ -421,22 +422,22 @@ final class ScreenshotManager {
             onStart: { [weak self] in
                 self?.startScrollingCapture(screen: screen, rect: rect)
             },
+            onStop: { [weak self] in
+                self?.stopScrollingCapture()
+            },
             onConfirm: { [weak self] in
                 self?.finishScrollingCapture(screen: screen, rect: rect, action: .confirm)
             },
             onDownload: { [weak self] in
                 self?.finishScrollingCapture(screen: screen, rect: rect, action: .download)
             },
-            onEdit: { [weak self] in
-                self?.finishScrollingCapture(screen: screen, rect: rect, action: .edit)
-            },
             onCancel: { [weak self] in
                 self?.cancelScrollingCapture()
             }
         )
 
-        let panelSize = NSSize(width: 430, height: 500)
-        let panelOrigin = scrollingPanelOrigin(panelSize: panelSize, selectionRect: rect, availableFrame: screen.visibleFrame)
+        let panelSize = NSSize(width: 260, height: 360)
+        let panelOrigin = scrollingPanelOrigin(panelSize: panelSize, selectionRect: rect, availableFrame: screen.frame)
         let panel = ScreenshotFloatingPanel(
             contentRect: NSRect(origin: panelOrigin, size: panelSize),
             styleMask: [.hudWindow, .nonactivatingPanel],
@@ -454,255 +455,68 @@ final class ScreenshotManager {
     }
 
     private func startScrollingCapture(screen: NSScreen, rect: NSRect) {
-        scrollingTask?.cancel()
-        scrollingPreviewTask?.cancel()
-        scrollingPreviewTask = nil
-        scrollDriver.stop()
-        scrollingFrames.removeAll()
-        scrollingInjectedDisplacements.removeAll()
-        scrollingStitchResult = nil
-        scrollingCaptureSign = 0
-        isFinishingScrollingCapture = false
-
+        guard !scrollingSession.hasStarted else { return }
         scrollingSession.hasStarted = true
         scrollingSession.isRunning = true
         scrollingSession.isCompleted = false
         scrollingSession.isFailed = false
+        scrollingSession.hasStitchedContent = false
         scrollingSession.errorMessage = nil
-        scrollingTask = Task { @MainActor in
-            do {
-                let captureResult = try await scrollDriver.capture(screen: screen, rect: rect) { [weak self] progress in
-                    self?.handleScrollingProgress(progress, screen: screen)
-                }
-                try Task.checkCancellation()
-                if captureResult.scrollSign != 0 {
-                    scrollingCaptureSign = captureResult.scrollSign
-                }
-                scrollingFrames = orderedScrollingFrames(captureResult.frames)
-                scrollingInjectedDisplacements = orderedScrollingDisplacements(captureResult.measuredDisplacements)
-                scrollingSession.isRunning = false
-                try await updateScrollingPreview(screen: screen, marksCompleted: true)
-            } catch is CancellationError {
-                scrollingSession.isRunning = false
-            } catch let captureFailure as ScrollDriverCaptureFailure {
-                scrollingFrames = orderedScrollingFrames(captureFailure.frames)
-                scrollingInjectedDisplacements = orderedScrollingDisplacements(
-                    captureFailure.estimatedDisplacements
-                )
-                handleScrollingFailure(captureFailure.code, screen: screen, rect: rect)
-            } catch let failure as ScrollingCaptureFailureCode {
-                handleScrollingFailure(failure, screen: screen, rect: rect)
-            } catch {
-                scrollingSession.isRunning = false
-                scrollingSession.errorMessage = error.localizedDescription
-                showCaptureError(error)
-            }
-        }
-    }
+        scrollingResultImage = nil
 
-    private func handleScrollingProgress(_ progress: ScrollDriver.Progress, screen: NSScreen) {
-        switch progress {
-        case .captured(let frame, let measuredDisplacements, let scrollSign, let shouldWarnSlowDown):
-            if scrollSign != 0 {
-                scrollingCaptureSign = scrollSign
-                scrollingSession.scrollSign = scrollSign
-            }
-            if scrollingCaptureSign < 0 {
-                scrollingFrames.append(frame)
-            } else {
-                scrollingFrames.insert(frame, at: 0)
-            }
-            scrollingInjectedDisplacements = orderedScrollingDisplacements(measuredDisplacements)
-            scrollingSession.frameCount = scrollingFrames.count
-            scrollingSession.isInterrupted = false
-            scrollingSession.shouldWarnSlowDown = shouldWarnSlowDown
-            scrollingSession.errorMessage = shouldWarnSlowDown
-                ? localization.string("screenshot.scrollingSlowWarning")
-                : nil
-            if scrollingFrames.count < 3 {
-                scrollingSession.previewImage = scrollingImage(from: frame, scale: screen.backingScaleFactor)
-            } else {
-                scheduleScrollingPreviewUpdate(screen: screen)
-            }
-        }
-    }
-
-    private func scheduleScrollingPreviewUpdate(screen: NSScreen) {
-        guard scrollingPreviewTask == nil else { return }
-        let frames = scrollingFrames
-        let displacements = scrollingInjectedDisplacements
-        let scale = screen.backingScaleFactor
-        let stitcher = imageStitcher
-        scrollingPreviewTask = Task { @MainActor [weak self] in
+        scrollingTask?.cancel()
+        scrollingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try stitcher.stitch(
-                        frames: frames,
-                        injectedDisplacements: displacements,
-                        backingScaleFactor: scale
-                    )
-                }.value
-                try Task.checkCancellation()
-                guard let self else { return }
-                self.scrollingPreviewTask = nil
-                if self.scrollingFrames.count == frames.count {
-                    self.applyScrollingStitchResult(result, scale: scale)
-                } else {
-                    self.scheduleScrollingPreviewUpdate(screen: screen)
+                try await self.scrollingController.start(
+                    screen: screen,
+                    rect: rect
+                ) { [weak self] update in
+                    self?.handleScrollingUpdate(update, scale: screen.backingScaleFactor)
                 }
             } catch is CancellationError {
-                self?.scrollingPreviewTask = nil
-                return
+                self.scrollingSession.isRunning = false
             } catch {
-                self?.scrollingPreviewTask = nil
-                if let failure = error as? ScrollingCaptureFailureCode {
-                    self?.scrollingSession.errorMessage = self?.scrollingFailureMessage(failure)
-                }
+                self.scrollingSession.isRunning = false
+                self.scrollingSession.isFailed = true
+                self.scrollingSession.errorMessage = error.localizedDescription
+                self.showCaptureError(error)
             }
         }
     }
 
-    private func updateScrollingPreview(screen: NSScreen, marksCompleted: Bool) async throws {
-        scrollingPreviewTask?.cancel()
-        guard scrollingFrames.count >= 3 else {
-            scrollingSession.isCompleted = false
-            scrollingSession.errorMessage = localization.string("screenshot.scrollingNoMovement")
-            return
-        }
-        let frames = scrollingFrames
-        let displacements = scrollingInjectedDisplacements
-        let scale = screen.backingScaleFactor
-        let stitcher = imageStitcher
-        let result = try await Task.detached(priority: .userInitiated) {
-            try stitcher.stitch(
-                frames: frames,
-                injectedDisplacements: displacements,
-                backingScaleFactor: scale
-            )
-        }.value
-        applyScrollingStitchResult(result, scale: scale)
-        scrollingSession.isCompleted = marksCompleted
-    }
-
-    private func applyScrollingStitchResult(_ result: ImageStitchResult, scale: CGFloat) {
-        scrollingStitchResult = result
-        scrollingSession.previewImage = scrollingImage(from: result.image, scale: scale)
-        scrollingSession.frameCount = scrollingFrames.count
-        scrollingSession.errorMessage = nil
-        scrollingSession.isInterrupted = false
-        for registration in result.registrations {
-            let confidence = String(format: "%.3f", registration.confidence)
-            print("[ScrollingScreenshot] pair=\(registration.pairIndex) dy=\(registration.displacementY) confidence=\(confidence) fallback=\(registration.usedFallback)")
-        }
-    }
-
-    private func handleScrollingFailure(
-        _ failure: ScrollingCaptureFailureCode,
-        screen: NSScreen,
-        rect: NSRect
+    private func handleScrollingUpdate(
+        _ update: SnapzyScrollingCaptureController.Update,
+        scale: CGFloat
     ) {
-        writeScrollingFailureDebug(failure)
-        scrollDriver.stop()
-        scrollingPreviewTask?.cancel()
-        scrollingPreviewTask = nil
-        scrollingFrames.removeAll()
-        scrollingInjectedDisplacements.removeAll()
-        scrollingStitchResult = nil
+        switch update {
+        case .preview(let image, let hasStitchedContent, let direction):
+            scrollingSession.previewImage = scrollingImage(from: image, scale: scale)
+            scrollingSession.hasStitchedContent = hasStitchedContent
+            scrollingSession.scrollSign = direction
+            scrollingSession.previewRevision += 1
+            scrollingSession.errorMessage = nil
+        case .alignmentPaused:
+            scrollingSession.errorMessage = localization.string("screenshot.scrollingNoOverlap")
+        case .directionChanged:
+            scrollingSession.errorMessage = localization.string("screenshot.scrollingDirectionChanged")
+        }
+    }
+
+    private func stopScrollingCapture() {
+        guard scrollingSession.isRunning else { return }
         scrollingSession.isRunning = false
-        scrollingSession.isCompleted = false
-        scrollingSession.isFailed = true
-        scrollingSession.shouldWarnSlowDown = false
-        scrollingSession.previewImage = nil
-        scrollingSession.frameCount = 0
-        scrollingSession.errorMessage = scrollingFailureMessage(failure)
-        isFinishingScrollingCapture = false
-        NSSound.beep()
-
-        let alert = NSAlert()
-        alert.messageText = localization.string("screenshot.scrollingFailedTitle")
-        alert.informativeText = scrollingFailureMessage(failure)
-        alert.addButton(withTitle: localization.string("screenshot.retry"))
-        alert.addButton(withTitle: localization.string("common.cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            showScrollingPanel(screen: screen, rect: rect)
-        }
-    }
-
-    private func writeScrollingFailureDebug(_ failure: ScrollingCaptureFailureCode) {
-        guard !scrollingFrames.isEmpty else { return }
-        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("WetoolsScrollingCapture-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            for (index, frame) in scrollingFrames.enumerated() {
-                let representation = NSBitmapImageRep(cgImage: frame)
-                guard let data = representation.representation(
-                    using: .png,
-                    properties: [.compressionFactor: 1]
-                ) else { continue }
-                try data.write(
-                    to: directory.appendingPathComponent(String(format: "frame_%03d.png", index)),
-                    options: .atomic
-                )
-            }
-            let displacementLog = scrollingInjectedDisplacements.enumerated()
-                .map { "pair=\($0.offset) dy=\($0.element)" }
-                .joined(separator: "\n")
-            let diagnosticText: String
-            if let report = ScrollingFrameDiagnostics.analyze(
-                frames: scrollingFrames,
-                estimatedDisplacements: scrollingInjectedDisplacements
-            ) {
-                let pairLines = report.pairs.map { pair in
-                    "pair=\(pair.pairIndex) measuredDy=\(pair.displacementY.map(String.init) ?? "nil") "
-                        + "overlap=\(pair.overlapRatio.map { String(format: "%.4f", $0) } ?? "nil") "
-                        + "difference=\(pair.difference.map { String(format: "%.4f", $0) } ?? "nil") "
-                        + "peakRatio=\(pair.peakRatio.map { String(format: "%.4f", $0) } ?? "nil") "
-                        + "estimate=\(pair.estimatedDisplacement.map(String.init) ?? "nil")"
-                }.joined(separator: "\n")
-                diagnosticText = """
-                thresholds=\(report.activeConfig)
-                colDiffMin=\(report.columnDifferenceMinimum)
-                colDiffMedian=\(report.columnDifferenceMedian)
-                colDiffMax=\(report.columnDifferenceMaximum)
-                colDiffThreshold=\(report.columnDifferenceThreshold)
-                staticColumnRatio=\(report.staticColumnRatio)
-                layout=\(String(describing: report.layout))
-                layoutError=\(String(describing: report.layoutError))
-                \(pairLines)
-                """
-            } else {
-                diagnosticText = "diagnostic=unavailable"
-            }
-            try """
-            failure=\(failure.rawValue)
-            frames=\(scrollingFrames.count)
-            \(displacementLog)
-            \(diagnosticText)
-            """
-            .write(
-                to: directory.appendingPathComponent("registration.log"),
-                atomically: true,
-                encoding: .utf8
-            )
-            print("[ScrollingScreenshot] capture debug: \(directory.path)")
-        } catch {
-            print("[ScrollingScreenshot] unable to write capture debug: \(error.localizedDescription)")
-        }
-    }
-
-    private func scrollingFailureMessage(_ failure: ScrollingCaptureFailureCode) -> String {
-        switch failure {
-        case .scrollTooFast:
-            return localization.string("screenshot.scrollingTooFastFailed")
-        case .directionReversed:
-            return localization.string("screenshot.scrollingDirectionChanged")
-        case .registrationFailed:
-            return localization.string("screenshot.scrollingRegistrationFailed")
-        case .layoutAmbiguous:
-            return localization.string("screenshot.scrollingLayoutAmbiguous")
-        case .internalStitchError:
-            return localization.string("screenshot.scrollingInternalStitchError")
+        scrollingTask?.cancel()
+        scrollingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let image = await self.scrollingController.stop()
+            guard let image else { return }
+            let resultImage = self.scrollingImage(from: image, scale: 1)
+            self.scrollingResultImage = resultImage
+            self.scrollingSession.previewImage = resultImage
+            self.scrollingSession.hasStitchedContent = image.height > 0
+            self.scrollingSession.isCompleted = true
+            self.scrollingSession.previewRevision += 1
         }
     }
 
@@ -714,73 +528,48 @@ final class ScreenshotManager {
         )
     }
 
-    private func orderedScrollingFrames(_ frames: [CGImage]) -> [CGImage] {
-        scrollingCaptureSign <= 0 ? frames : Array(frames.reversed())
-    }
-
-    private func orderedScrollingDisplacements(_ displacements: [Int]) -> [Int] {
-        scrollingCaptureSign <= 0 ? displacements : Array(displacements.reversed())
-    }
-
-    private func finishScrollingCapture(screen: NSScreen, rect: NSRect, action: ScrollingCompletionAction) {
+    private func finishScrollingCapture(
+        screen: NSScreen,
+        rect: NSRect,
+        action: ScrollingCompletionAction
+    ) {
         guard !isFinishingScrollingCapture else { return }
-        guard !scrollingFrames.isEmpty else { return }
+        guard scrollingSession.hasStitchedContent else { return }
         isFinishingScrollingCapture = true
         scrollingSession.isRunning = false
-        scrollDriver.stop()
         scrollingTask?.cancel()
-        scrollingTask = nil
-        scrollingPreviewTask?.cancel()
-        scrollingPreviewTask = nil
-
-        Task { @MainActor in
-            do {
-                if scrollingStitchResult == nil {
-                    try await updateScrollingPreview(screen: screen, marksCompleted: true)
-                }
-            } catch {
-                isFinishingScrollingCapture = false
-                if let failure = error as? ScrollingCaptureFailureCode {
-                    handleScrollingFailure(failure, screen: screen, rect: rect)
-                } else {
-                    showCaptureError(error)
-                }
-                return
-            }
-            guard scrollingStitchResult != nil, let image = scrollingSession.previewImage else {
-                isFinishingScrollingCapture = false
-                showUnsupportedNotice(messageKey: "screenshot.scrollingNoMovement")
+        scrollingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let capturedImage = await self.scrollingController.stop()
+            let image = capturedImage.map { self.scrollingImage(from: $0, scale: 1) }
+                ?? self.scrollingResultImage
+            guard let image else {
+                self.isFinishingScrollingCapture = false
+                self.showUnsupportedNotice(messageKey: "screenshot.scrollingNoMovement")
                 return
             }
             switch action {
             case .confirm:
-                copyToPasteboard(image)
+                self.copyToPasteboard(image)
             case .download:
-                saveScrollingImage(image)
-            case .edit:
-                openPreview(image: image, previewScreen: screen, usesFullScreenCanvas: true, allowsZoom: true)
+                self.saveScrollingImage(image)
             }
-            scrollingFrames.removeAll()
-            scrollingInjectedDisplacements.removeAll()
-            scrollingStitchResult = nil
-            isFinishingScrollingCapture = false
-            closeScrollingPanel()
+            self.scrollingResultImage = nil
+            self.isFinishingScrollingCapture = false
+            self.closeScrollingPanel()
         }
     }
 
     private func cancelScrollingCapture() {
-        scrollDriver.stop()
         scrollingTask?.cancel()
-        scrollingTask = nil
-        scrollingPreviewTask?.cancel()
-        scrollingPreviewTask = nil
-        isFinishingScrollingCapture = false
-        scrollingFrames.removeAll()
-        scrollingInjectedDisplacements.removeAll()
-        scrollingStitchResult = nil
-        scrollingCaptureSign = 0
-        scrollingSession.reset()
-        closeScrollingPanel()
+        scrollingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.scrollingController.cancel()
+            self.scrollingResultImage = nil
+            self.isFinishingScrollingCapture = false
+            self.scrollingSession.reset()
+            self.closeScrollingPanel()
+        }
     }
 
     private func saveScrollingImage(_ image: NSImage) {
@@ -801,11 +590,19 @@ final class ScreenshotManager {
 
     private func scrollingPanelOrigin(panelSize: NSSize, selectionRect rect: NSRect, availableFrame: NSRect) -> NSPoint {
         let gap: CGFloat = 10
+        let clampedY = min(
+            max(rect.midY - panelSize.height / 2, availableFrame.minY),
+            availableFrame.maxY - panelSize.height
+        )
+        let clampedX = min(
+            max(rect.midX - panelSize.width / 2, availableFrame.minX),
+            availableFrame.maxX - panelSize.width
+        )
         let candidates = [
-            NSPoint(x: rect.maxX + gap, y: rect.maxY - panelSize.height),
-            NSPoint(x: rect.minX - panelSize.width - gap, y: rect.maxY - panelSize.height),
-            NSPoint(x: rect.maxX - panelSize.width, y: rect.minY - panelSize.height - gap),
-            NSPoint(x: rect.maxX - panelSize.width, y: rect.maxY + gap)
+            NSPoint(x: rect.maxX + gap, y: clampedY),
+            NSPoint(x: rect.minX - panelSize.width - gap, y: clampedY),
+            NSPoint(x: clampedX, y: rect.minY - panelSize.height - gap),
+            NSPoint(x: clampedX, y: rect.maxY + gap)
         ]
         for candidate in candidates {
             let candidateRect = NSRect(origin: candidate, size: panelSize)
@@ -813,17 +610,35 @@ final class ScreenshotManager {
                 return candidate
             }
         }
-        return NSPoint(
-            x: max(availableFrame.minX + 8, availableFrame.maxX - panelSize.width - 8),
-            y: max(availableFrame.minY + 8, availableFrame.maxY - panelSize.height - 8)
-        )
+        return candidates
+            .map { NSRect(origin: $0, size: panelSize) }
+            .map { candidate in
+                NSRect(
+                    x: min(max(candidate.minX, availableFrame.minX), availableFrame.maxX - panelSize.width),
+                    y: min(max(candidate.minY, availableFrame.minY), availableFrame.maxY - panelSize.height),
+                    width: panelSize.width,
+                    height: panelSize.height
+                )
+            }
+            .min { lhs, rhs in
+                lhs.intersection(rect).width * lhs.intersection(rect).height
+                    < rhs.intersection(rect).width * rhs.intersection(rect).height
+            }?.origin ?? availableFrame.origin
     }
 
     private func captureArea(on screen: NSScreen, rect: NSRect, finishToClipboard: Bool = false) {
         Task { @MainActor in
             do {
-                try await Task.sleep(nanoseconds: 120_000_000)
-                let image = try await screenshotService.captureArea(on: screen, rect: rect)
+                let image: NSImage
+                let screenImage: NSImage?
+                if finishToClipboard {
+                    image = try await screenshotService.captureArea(on: screen, rect: rect)
+                    screenImage = nil
+                } else {
+                    let capture = try await screenshotService.captureAreaWithBackground(on: screen, rect: rect)
+                    image = capture.0
+                    screenImage = capture.1
+                }
                 let cornerRadius = selectedWindowCornerRadius(for: rect, on: screen)
                 let previewImage = cornerRadius > 0 ? image.withRoundedCorners(radius: cornerRadius) : image
                 if finishToClipboard {
@@ -831,7 +646,6 @@ final class ScreenshotManager {
                         showScreenshotCopiedToast()
                     }
                 } else {
-                    let screenImage = try await screenshotService.captureFullScreen(on: screen)
                     openPreview(image: previewImage, screenImage: screenImage, sourceRect: rect)
                 }
             } catch {
@@ -993,38 +807,8 @@ final class ScreenshotManager {
     }
 
     private func selectedWindowCornerRadius(for rect: NSRect, on screen: NSScreen) -> CGFloat {
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return 0
-        }
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        let allScreensFrame = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
-
-        for window in windows {
-            guard (window[kCGWindowLayer as String] as? Int) == 0,
-                  (window[kCGWindowOwnerPID as String] as? pid_t) != currentPID,
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let x = bounds["X"] as? CGFloat,
-                  let y = bounds["Y"] as? CGFloat,
-                  let width = bounds["Width"] as? CGFloat,
-                  let height = bounds["Height"] as? CGFloat,
-                  width > 24,
-                  height > 24 else {
-                continue
-            }
-
-            let windowRect = NSRect(
-                x: x,
-                y: allScreensFrame.maxY - y - height,
-                width: width,
-                height: height
-            ).intersection(screen.frame)
-
-            if windowRect.isClose(to: rect, tolerance: 3) {
-                return 12
-            }
-        }
-
-        return 0
+        ScreenshotSelectionView.onScreenWindowRects(on: screen)
+            .contains { $0.isClose(to: rect, tolerance: 3) } ? 12 : 0
     }
 
     private func closeActionPanel() {
@@ -1608,7 +1392,6 @@ private struct ScreenRecordingControlView: View {
 private enum ScrollingCompletionAction {
     case confirm
     case download
-    case edit
 }
 
 @MainActor
@@ -1618,11 +1401,10 @@ private final class ScrollingCaptureSession: ObservableObject {
     @Published var isCompleted = false
     @Published var isFailed = false
     @Published var previewImage: NSImage?
-    @Published var frameCount = 0
+    @Published var hasStitchedContent = false
+    @Published var previewRevision = 0
     @Published var errorMessage: String?
-    @Published var isInterrupted = false
     @Published var scrollSign = 0
-    @Published var shouldWarnSlowDown = false
 
     func reset() {
         hasStarted = false
@@ -1630,11 +1412,10 @@ private final class ScrollingCaptureSession: ObservableObject {
         isCompleted = false
         isFailed = false
         previewImage = nil
-        frameCount = 0
+        hasStitchedContent = false
+        previewRevision = 0
         errorMessage = nil
-        isInterrupted = false
         scrollSign = 0
-        shouldWarnSlowDown = false
     }
 }
 
@@ -1642,13 +1423,13 @@ private struct ScrollingScreenshotControlView: View {
     @ObservedObject var localization: LocalizationManager
     @ObservedObject var session: ScrollingCaptureSession
     let onStart: () -> Void
+    let onStop: () -> Void
     let onConfirm: () -> Void
     let onDownload: () -> Void
-    let onEdit: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        VStack(spacing: 8) {
             if session.hasStarted {
                 activePreview
             } else {
@@ -1664,7 +1445,7 @@ private struct ScrollingScreenshotControlView: View {
 
             controls
         }
-        .padding(10)
+        .padding(8)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -1685,13 +1466,11 @@ private struct ScrollingScreenshotControlView: View {
                                 }
                                 .frame(maxWidth: .infinity)
                             }
-                            .onChange(of: session.frameCount) { _ in
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    proxy.scrollTo(
-                                        session.scrollSign > 0 ? "scroll-preview-top" : "scroll-preview-bottom",
-                                        anchor: session.scrollSign > 0 ? .top : .bottom
-                                    )
-                                }
+                            .onChange(of: session.previewRevision) { _ in
+                                proxy.scrollTo(
+                                    session.scrollSign > 0 ? "scroll-preview-top" : "scroll-preview-bottom",
+                                    anchor: session.scrollSign > 0 ? .top : .bottom
+                                )
                             }
                         }
                     }
@@ -1707,27 +1486,14 @@ private struct ScrollingScreenshotControlView: View {
             if let errorMessage = session.errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(session.shouldWarnSlowDown || session.isInterrupted ? .orange : .red)
+                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if session.isRunning {
-                Text("✓ " + localization.string("screenshot.scrollingFrameCount", session.frameCount))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
             }
         }
     }
 
     private var controls: some View {
-        VStack(spacing: 8) {
-            Button {
-                onStart()
-            } label: {
-                Image(systemName: "play.fill")
-                    .frame(width: 28, height: 28)
-            }
-            .disabled(session.isRunning || session.isCompleted)
-            .help(localization.string("screenshot.scrollingStart"))
-
+        HStack(spacing: 14) {
             Button {
                 onCancel()
             } label: {
@@ -1738,31 +1504,45 @@ private struct ScrollingScreenshotControlView: View {
             .help(localization.string("common.cancel"))
 
             Button {
+                onStart()
+            } label: {
+                Image(systemName: "play.fill")
+                    .frame(width: 28, height: 28)
+            }
+            .disabled(session.hasStarted)
+            .help(localization.string("screenshot.scrollingStart"))
+
+            Button {
+                onStop()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .frame(width: 28, height: 28)
+            }
+            .disabled(!session.isRunning)
+            .help(localization.string("screenshot.scrollingStop"))
+
+            Button {
                 onConfirm()
             } label: {
                 Image(systemName: "checkmark")
                     .foregroundStyle(.green)
                     .frame(width: 28, height: 28)
             }
-            .disabled(session.previewImage == nil || session.frameCount < 3)
+            .disabled(!session.hasStitchedContent)
             .help(localization.string("screenshot.finishToClipboard"))
 
             Button(action: onDownload) {
                 Image(systemName: "arrow.down.to.line")
                     .frame(width: 28, height: 28)
             }
-            .disabled(session.previewImage == nil || session.frameCount < 3)
+            .disabled(!session.hasStitchedContent)
             .help(localization.string("screenshot.saveImage"))
 
-            Button(action: onEdit) {
-                Image(systemName: "pencil")
-                    .frame(width: 28, height: 28)
-            }
-            .disabled(session.previewImage == nil || session.frameCount < 3)
-            .help(localization.string("screenshot.edit"))
         }
         .buttonStyle(.borderless)
         .font(.system(size: 16, weight: .semibold))
+        .frame(maxWidth: .infinity)
+        .frame(height: 38)
     }
 }
 
@@ -1804,7 +1584,7 @@ private enum ScreenshotCaptureMode: CaseIterable {
     case scrolling
     case recording
 
-    static let visibleCases: [ScreenshotCaptureMode] = [.screenshot, .recording]
+    static let visibleCases: [ScreenshotCaptureMode] = [.screenshot, .scrolling, .recording]
 
     var localizationKey: String {
         switch self {
@@ -1824,13 +1604,12 @@ private final class ScreenshotSelectionWindow: NSWindow {
         completion: @escaping (ScreenshotCaptureMode, NSScreen?, NSRect?, Bool) -> Void
     ) {
         let view = ScreenshotSelectionView(
-            frame: screen.frame,
+            screen: screen,
             localization: localization,
             initialMode: initialMode,
             showsModeSelector: showsModeSelector,
             completion: completion
         )
-        view.screenForCapture = screen
         super.init(
             contentRect: screen.frame,
             styleMask: [.borderless],
@@ -2065,8 +1844,8 @@ private final class ScreenshotAdjustmentView: NSView {
 }
 
 private final class ScreenshotSelectionView: NSView {
-    var screenForCapture: NSScreen?
-
+    private let screenForCapture: NSScreen
+    private let windowRects: [NSRect]
     private let localization: LocalizationManager
     private let completion: (ScreenshotCaptureMode, NSScreen?, NSRect?, Bool) -> Void
     private let showsModeSelector: Bool
@@ -2075,20 +1854,27 @@ private final class ScreenshotSelectionView: NSView {
     private var currentPoint: NSPoint?
     private var hoveredGlobalRect: NSRect?
     private var didChangeModeOnMouseDown = false
+    private lazy var modes = ScreenshotCaptureMode.visibleCases.map { mode in
+        (mode, localization.string(mode.localizationKey))
+    }
+    private let modeFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private lazy var modeWidths = modes.map { ceil(($0.1 as NSString).size(withAttributes: [.font: modeFont]).width) + 26 }
     private var modeButtonRects: [ScreenshotCaptureMode: NSRect] = [:]
 
     init(
-        frame: NSRect,
+        screen: NSScreen,
         localization: LocalizationManager,
         initialMode: ScreenshotCaptureMode,
         showsModeSelector: Bool,
         completion: @escaping (ScreenshotCaptureMode, NSScreen?, NSRect?, Bool) -> Void
     ) {
+        screenForCapture = screen
+        windowRects = Self.onScreenWindowRects(on: screen)
         self.localization = localization
         self.completion = completion
         self.selectedMode = initialMode
         self.showsModeSelector = showsModeSelector
-        super.init(frame: frame)
+        super.init(frame: NSRect(origin: .zero, size: screen.frame.size))
         wantsLayer = true
         updateHoveredRect(at: NSEvent.mouseLocation)
     }
@@ -2102,6 +1888,7 @@ private final class ScreenshotSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let selection = selectionRect ?? hoveredSelectionRect
 
+        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
         NSColor.black.withAlphaComponent(0.25).setFill()
         let dimPath = NSBezierPath(rect: bounds)
         if let selection {
@@ -2110,9 +1897,7 @@ private final class ScreenshotSelectionView: NSView {
         dimPath.windingRule = .evenOdd
         dimPath.fill()
 
-        guard let selection else { return }
-        CaptureSelectionBorder.draw(selection, in: self)
-
+        if let selection { CaptureSelectionBorder.draw(selection, in: self) }
         drawModeSelectorIfNeeded()
     }
 
@@ -2138,8 +1923,12 @@ private final class ScreenshotSelectionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        currentPoint = convert(event.locationInWindow, from: nil)
-        needsDisplay = true
+        guard startPoint != nil else { return }
+        let previous = selectionRect ?? hoveredSelectionRect
+        let point = convert(event.locationInWindow, from: nil)
+        guard currentPoint != point else { return }
+        currentPoint = point
+        invalidateSelection(from: previous, to: selectionRect ?? hoveredSelectionRect)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -2157,7 +1946,7 @@ private final class ScreenshotSelectionView: NSView {
 
         completeAfterCurrentEvent(
             screen: screenForCapture,
-            rect: hoveredGlobalRect ?? screenForCapture?.frame,
+            rect: hoveredGlobalRect ?? screenForCapture.frame,
             finishToClipboard: false
         )
     }
@@ -2171,7 +1960,7 @@ private final class ScreenshotSelectionView: NSView {
                 let screenRect = convert(selection, to: nil)
                 rect = window?.convertToScreen(screenRect) ?? screenRect
             } else {
-                rect = hoveredGlobalRect ?? screenForCapture?.frame
+                rect = hoveredGlobalRect ?? screenForCapture.frame
             }
             completeAfterCurrentEvent(
                 screen: screenForCapture,
@@ -2201,29 +1990,25 @@ private final class ScreenshotSelectionView: NSView {
 
     private func drawModeSelectorIfNeeded() {
         guard showsModeSelector else { return }
-        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        let modes = ScreenshotCaptureMode.visibleCases
-        let buttonWidths = modes.map { mode in
-            ceil(localization.string(mode.localizationKey).size(withAttributes: [.font: font]).width) + 28
-        }
         let buttonHeight: CGFloat = 32
-        let spacing: CGFloat = 6
-        let totalWidth = buttonWidths.reduce(0, +) + CGFloat(modes.count - 1) * spacing
-        let origin = NSPoint(x: bounds.midX - totalWidth / 2, y: bounds.maxY - 58)
-        let containerRect = NSRect(
-            x: origin.x - 8,
-            y: origin.y - 8,
-            width: totalWidth + 16,
-            height: buttonHeight + 16
-        )
+        let spacing: CGFloat = 4
+        let totalWidth = modeWidths.reduce(0, +) + CGFloat(modes.count - 1) * spacing
+        let origin = NSPoint(x: bounds.midX - totalWidth / 2, y: bounds.maxY - 60)
+        let containerRect = NSRect(x: origin.x - 5, y: origin.y - 5, width: totalWidth + 10, height: buttonHeight + 10)
 
-        NSColor.black.withAlphaComponent(0.72).setFill()
-        NSBezierPath(roundedRect: containerRect, xRadius: 10, yRadius: 10).fill()
+        let container = NSBezierPath(roundedRect: containerRect, xRadius: 8, yRadius: 8)
+        NSColor(white: 0.12, alpha: 0.96).setFill()
+        container.fill()
+        NSColor(white: 1, alpha: 0.17).setStroke()
+        container.stroke()
 
         modeButtonRects.removeAll()
         var buttonX = origin.x
-        for (index, mode) in modes.enumerated() {
-            let buttonWidth = buttonWidths[index]
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        for (index, entry) in modes.enumerated() {
+            let (mode, title) = entry
+            let buttonWidth = modeWidths[index]
             let rect = NSRect(
                 x: buttonX,
                 y: origin.y,
@@ -2232,18 +2017,16 @@ private final class ScreenshotSelectionView: NSView {
             )
             buttonX += buttonWidth + spacing
             modeButtonRects[mode] = rect
-            (mode == selectedMode ? NSColor.systemBlue : NSColor.white.withAlphaComponent(0.12)).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
+            (mode == selectedMode ? NSColor.systemBlue : NSColor.clear).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
 
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = .center
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: NSColor.white,
+                .font: modeFont,
+                .foregroundColor: mode == selectedMode ? NSColor.white : NSColor(white: 0.85, alpha: 1),
                 .paragraphStyle: paragraph
             ]
             let titleRect = rect.insetBy(dx: 4, dy: 8)
-            localization.string(mode.localizationKey).draw(in: titleRect, withAttributes: attributes)
+            title.draw(in: titleRect, withAttributes: attributes)
         }
     }
 
@@ -2259,25 +2042,33 @@ private final class ScreenshotSelectionView: NSView {
     }
 
     private var hoveredSelectionRect: NSRect? {
-        guard let hoveredGlobalRect, let window else { return nil }
-        return convert(window.convertFromScreen(hoveredGlobalRect), from: nil).intersection(bounds)
+        hoveredGlobalRect.map {
+            $0.offsetBy(dx: -screenForCapture.frame.minX, dy: -screenForCapture.frame.minY).intersection(bounds)
+        }
     }
 
     private func updateHoveredRect(at globalPoint: NSPoint) {
         guard startPoint == nil || selectionRect == nil else { return }
-        hoveredGlobalRect = Self.windowRect(containing: globalPoint, on: screenForCapture) ?? screenForCapture?.frame
-        needsDisplay = true
+        let next = windowRects.first { $0.contains(globalPoint) } ?? screenForCapture.frame
+        guard next != hoveredGlobalRect else { return }
+        let previous = hoveredSelectionRect
+        hoveredGlobalRect = next
+        invalidateSelection(from: previous, to: hoveredSelectionRect)
     }
 
-    private static func windowRect(containing point: NSPoint, on screen: NSScreen?) -> NSRect? {
+    private func invalidateSelection(from previous: NSRect?, to next: NSRect?) {
+        let changed = (previous ?? .null).union(next ?? .null)
+        if !changed.isNull { setNeedsDisplay(changed.insetBy(dx: -2, dy: -2)) }
+    }
+
+    static func onScreenWindowRects(on screen: NSScreen) -> [NSRect] {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
+            return []
         }
         let currentPID = ProcessInfo.processInfo.processIdentifier
-        let screenFrame = screen?.frame
-        let allScreensFrame = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
 
-        for window in windows {
+        return windows.compactMap { window in
             guard (window[kCGWindowLayer as String] as? Int) == 0,
                   (window[kCGWindowOwnerPID as String] as? pid_t) != currentPID,
                   let bounds = window[kCGWindowBounds as String] as? [String: Any],
@@ -2287,21 +2078,17 @@ private final class ScreenshotSelectionView: NSView {
                   let height = bounds["Height"] as? CGFloat,
                   width > 24,
                   height > 24 else {
-                continue
+                return nil
             }
 
             let rect = NSRect(
                 x: x,
-                y: allScreensFrame.maxY - y - height,
+                y: primaryTop - y - height,
                 width: width,
                 height: height
-            )
-            guard rect.contains(point) else { continue }
-            if let screenFrame, rect.intersection(screenFrame).isEmpty { continue }
-            return screenFrame.map { rect.intersection($0) } ?? rect
+            ).intersection(screen.frame)
+            return rect.isEmpty ? nil : rect
         }
-
-        return nil
     }
 }
 

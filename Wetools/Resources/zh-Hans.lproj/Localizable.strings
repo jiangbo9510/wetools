@@ -91,7 +91,7 @@
 "screenshot.scrollingStart" = "开始滚动截图";
 "screenshot.scrollingResume" = "继续滚动截图";
 "screenshot.scrollingStop" = "结束滚动截图";
-"screenshot.scrollingReadyHint" = "点击开始后，在选区内向上或向下缓慢滚动；一次长截图只能保持一个方向。";
+"screenshot.scrollingReadyHint" = "点击开始后，将鼠标放在选区内并持续向下缓慢滚动，完成后点击结束。";
 "screenshot.scrollingTooFastFailed" = "滑动太快，相邻画面没有足够重叠，长截图失败。请重新开始并减慢滑动速度。";
 "screenshot.scrollingDirectionChanged" = "长截图期间只能沿一个方向滑动。检测到反向滑动，本次长截图已结束，请重新开始。";
 "screenshot.scrollingSlowWarning" = "请滚慢一点，继续滚动可能导致内容缺失。";
@@ -121,7 +121,6 @@
 "screenshot.scrollingLowTextureWarning" = "选区内容过于单一，将尝试继续，结果可能需要人工检查。";
 "screenshot.scrollingMixedContent" = "该区域包含固定不动的内容（如侧边栏/工具条），请重新框选纯滚动内容区域";
 "screenshot.scrollingProbing" = "正在检测该区域是否支持长截图…";
-"screenshot.scrollingFrameCount" = "已拼接 %d 帧";
 "screenshot.edit" = "编辑截图";
 "screenshot.zoomIn" = "放大";
 "screenshot.zoomOut" = "缩小";
@@ -149,9 +148,10 @@
 "screenshot.tagText" = "标签文字";
 
 "clipboard.history" = "历史";
-"clipboard.search" = "搜索剪贴板历史";
 "clipboard.empty" = "暂无剪贴板历史";
 "clipboard.clearAll" = "清除历史";
+"clipboard.previousPage" = "上一页";
+"clipboard.nextPage" = "下一页";
 "clipboard.image" = "图片";
 
 "llm.action" = "处理方式";

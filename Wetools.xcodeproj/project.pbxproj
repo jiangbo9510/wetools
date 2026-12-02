@@ -38,8 +38,9 @@
 		10A000000000000000000029 /* ScreenCaptureScreenshotService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000032 /* ScreenCaptureScreenshotService.swift */; };
 		10A000000000000000000030 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000033 /* Assets.xcassets */; };
 		10A000000000000000000031 /* ScreenRecordingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000034 /* ScreenRecordingManager.swift */; };
-		10A000000000000000000032 /* ScrollProbeCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000035 /* ScrollProbeCore.swift */; };
-		10A000000000000000000033 /* ScrollabilityProbeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000036 /* ScrollabilityProbeService.swift */; };
+		10A000000000000000000034 /* SnapzyScrollingCaptureStitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000037 /* SnapzyScrollingCaptureStitcher.swift */; };
+		10A000000000000000000035 /* SnapzyScrollingCaptureController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000038 /* SnapzyScrollingCaptureController.swift */; };
+		10A000000000000000000036 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = 10B000000000000000000039 /* THIRD_PARTY_NOTICES.md */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -79,6 +80,9 @@
 		10B000000000000000000034 /* ScreenRecordingManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenRecordingManager.swift; sourceTree = "<group>"; };
 		10B000000000000000000035 /* ScrollProbeCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollProbeCore.swift; sourceTree = "<group>"; };
 		10B000000000000000000036 /* ScrollabilityProbeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollabilityProbeService.swift; sourceTree = "<group>"; };
+		10B000000000000000000037 /* SnapzyScrollingCaptureStitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapzyScrollingCaptureStitcher.swift; sourceTree = "<group>"; };
+		10B000000000000000000038 /* SnapzyScrollingCaptureController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapzyScrollingCaptureController.swift; sourceTree = "<group>"; };
+		10B000000000000000000039 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -96,6 +100,7 @@
 			isa = PBXGroup;
 			children = (
 				10D000000000000000000002 /* Wetools */,
+				10B000000000000000000039 /* THIRD_PARTY_NOTICES.md */,
 				10D000000000000000000009 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -216,6 +221,8 @@
 				10B000000000000000000032 /* ScreenCaptureScreenshotService.swift */,
 				10B000000000000000000035 /* ScrollProbeCore.swift */,
 				10B000000000000000000036 /* ScrollabilityProbeService.swift */,
+				10B000000000000000000037 /* SnapzyScrollingCaptureStitcher.swift */,
+				10B000000000000000000038 /* SnapzyScrollingCaptureController.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -307,6 +314,7 @@
 				10A000000000000000000021 /* zh-Hans Localizable.strings in Resources */,
 				10A000000000000000000022 /* en Localizable.strings in Resources */,
 				10A000000000000000000030 /* Assets.xcassets in Resources */,
+				10A000000000000000000036 /* THIRD_PARTY_NOTICES.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -345,8 +353,8 @@
 				10A000000000000000000028 /* ScreenshotActionPanelView.swift in Sources */,
 				10A000000000000000000029 /* ScreenCaptureScreenshotService.swift in Sources */,
 				10A000000000000000000031 /* ScreenRecordingManager.swift in Sources */,
-				10A000000000000000000032 /* ScrollProbeCore.swift in Sources */,
-				10A000000000000000000033 /* ScrollabilityProbeService.swift in Sources */,
+				10A000000000000000000034 /* SnapzyScrollingCaptureStitcher.swift in Sources */,
+				10A000000000000000000035 /* SnapzyScrollingCaptureController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -477,7 +485,7 @@
 				CODE_SIGN_ENTITLEMENTS = Wetools/Resources/Wetools.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = 42923M6JDX;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -487,7 +495,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.4;
+				MARKETING_VERSION = 0.0.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yourname.Wetools;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -503,7 +511,7 @@
 				CODE_SIGN_ENTITLEMENTS = Wetools/Resources/Wetools.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = 42923M6JDX;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Wetools/Resources/Info.plist;
@@ -511,7 +519,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.4;
+				MARKETING_VERSION = 0.0.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yourname.Wetools;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

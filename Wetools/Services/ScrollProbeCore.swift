@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import Vision
 
 public struct ScrollCorrelationPoint: Sendable {
     public let deltaY: Int
@@ -101,9 +102,16 @@ public struct ScrollingCaptureConfig: Sendable {
     public var overlapWarningRatio = 0.35
     public var registrationPeakRatioThreshold = 1.15
     public var strictRegistrationPeakRatioThreshold = 1.30
-    public var registrationEstimateTolerancePixels = 16
+    public var registrationEstimateTolerancePixels = 24
     public var strictRegistrationEstimateTolerancePixels = 12
     public var registrationContinuityTolerancePixels = 8
+    public var visionBandCount = 5
+    public var visionMinimumBandAgreement = 3
+    public var visionAgreementTolerancePixels = 4
+    public var visionSearchRadiusPixels = 16
+    public var visionMaximumHorizontalShiftPixels = 4
+    public var visionMinimumConfidence: Float = 0.45
+    public var visionFullFrameMinimumConfidence: Float = 0.85
     public var directionReversalMinimumPixels = 40
     public var strictDirectionReversalMinimumPixels = 10
     public var directionReversalFrameRatio = 0.05
@@ -124,6 +132,7 @@ public struct ScrollingCaptureConfig: Sendable {
     public var strictLayoutMaximumFixedColumnRatio = 0.60
     public var layoutMinimumScrollingColumnRatio = 0.40
     public var layoutTextureVarianceThreshold = 4.0
+    public var layoutInteriorExactDifferenceThreshold = 0.25
     public var repeatedContentCorrelationThreshold = 0.90
     public var repeatedContentMinimumColumnWidth = 40
     public var repeatedContentLagTolerancePixels = 5
@@ -145,6 +154,7 @@ public struct ScrollingCaptureConfig: Sendable {
     public var coarseDownsample = 2
     public var refinementRadius = 8
     public var registrationMAEThreshold = 20.0
+    public var guidedRegistrationMAEThreshold = 40.0
     public var peakRatioThreshold = 1.3
     public var fixedRowMAEThreshold = 0.8
     public var debugSeams = false
@@ -215,6 +225,7 @@ public struct ScrollingCaptureConfig: Sendable {
             + "peak>=\(effectiveRegistrationPeakRatioThreshold) "
             + "estimate<=\(effectiveRegistrationEstimateTolerancePixels)px "
             + "continuity<=\(registrationContinuityTolerancePixels)px "
+            + "visionBands=\(visionMinimumBandAgreement)/\(visionBandCount) "
             + "reversePairs=\(effectiveDirectionReversalPairLimit) "
             + "fixedColumns=\(effectiveLayoutMinimumFixedColumnRatio)...\(effectiveLayoutMaximumFixedColumnRatio)"
     }
@@ -694,6 +705,151 @@ public struct ScrollStitchMatch: Sendable {
     public let peakRatio: Double
 }
 
+public struct VisionScrollOffsetEstimate: Sendable {
+    public let direction: ScrollStitchDirection
+    public let displacementY: Int
+    public let horizontalShift: Int
+    public let confidence: Float
+    public let agreeingBandCount: Int
+    public let usedFullFrameFallback: Bool
+}
+
+public enum VisionScrollRegistrationEstimator {
+    public static func estimate(
+        previous: CGImage,
+        current: CGImage,
+        requiredDirection: ScrollStitchDirection? = nil,
+        config: ScrollingCaptureConfig = .default
+    ) -> VisionScrollOffsetEstimate? {
+        guard previous.width == current.width,
+              previous.height == current.height,
+              previous.width > 0,
+              previous.height > 0 else { return nil }
+
+        let bandRects = verticalBands(
+            width: previous.width,
+            height: previous.height,
+            count: config.visionBandCount
+        )
+        let bandEstimates = bandRects.compactMap { rect -> RawEstimate? in
+            guard let previousBand = previous.cropping(to: rect),
+                  let currentBand = current.cropping(to: rect) else { return nil }
+            return rawEstimate(previous: previousBand, current: currentBand)
+        }.filter {
+            isValid(
+                $0,
+                frameHeight: previous.height,
+                requiredDirection: requiredDirection,
+                config: config
+            )
+        }
+
+        if let group = bestAgreementGroup(
+            bandEstimates,
+            tolerance: config.visionAgreementTolerancePixels
+        ), group.count >= min(config.visionMinimumBandAgreement, bandRects.count) {
+            return makeEstimate(group: group, usedFullFrameFallback: false)
+        }
+
+        guard let fullFrame = rawEstimate(previous: previous, current: current),
+              fullFrame.confidence >= config.visionFullFrameMinimumConfidence,
+              isValid(
+                  fullFrame,
+                  frameHeight: previous.height,
+                  requiredDirection: requiredDirection,
+                  config: config
+              ) else { return nil }
+        return makeEstimate(group: [fullFrame], usedFullFrameFallback: true)
+    }
+
+    private struct RawEstimate {
+        let x: Int
+        let y: Int
+        let confidence: Float
+
+        var direction: ScrollStitchDirection { y >= 0 ? .down : .up }
+        var displacement: Int { abs(y) }
+    }
+
+    private static func rawEstimate(previous: CGImage, current: CGImage) -> RawEstimate? {
+        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: previous)
+        let handler = VNImageRequestHandler(cgImage: current, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return nil
+        }
+        guard let observation = request.results?.first as? VNImageTranslationAlignmentObservation else {
+            return nil
+        }
+        return RawEstimate(
+            x: Int(observation.alignmentTransform.tx.rounded()),
+            y: Int(observation.alignmentTransform.ty.rounded()),
+            confidence: observation.confidence
+        )
+    }
+
+    private static func isValid(
+        _ estimate: RawEstimate,
+        frameHeight: Int,
+        requiredDirection: ScrollStitchDirection?,
+        config: ScrollingCaptureConfig
+    ) -> Bool {
+        let maximumDisplacement = Int(Double(frameHeight) * config.maximumDisplacementRatio)
+        guard estimate.confidence >= config.visionMinimumConfidence,
+              abs(estimate.x) <= config.visionMaximumHorizontalShiftPixels,
+              estimate.displacement >= config.stationaryDisplacementPixels,
+              estimate.displacement <= maximumDisplacement else { return false }
+        return requiredDirection == nil || estimate.direction == requiredDirection
+    }
+
+    private static func bestAgreementGroup(
+        _ estimates: [RawEstimate],
+        tolerance: Int
+    ) -> [RawEstimate]? {
+        estimates.map { anchor in
+            estimates.filter {
+                $0.direction == anchor.direction
+                    && abs($0.displacement - anchor.displacement) <= tolerance
+            }
+        }.max { lhs, rhs in
+            if lhs.count == rhs.count {
+                return lhs.reduce(0) { $0 + $1.confidence }
+                    < rhs.reduce(0) { $0 + $1.confidence }
+            }
+            return lhs.count < rhs.count
+        }
+    }
+
+    private static func makeEstimate(
+        group: [RawEstimate],
+        usedFullFrameFallback: Bool
+    ) -> VisionScrollOffsetEstimate? {
+        guard let first = group.first else { return nil }
+        let count = max(1, group.count)
+        return VisionScrollOffsetEstimate(
+            direction: first.direction,
+            displacementY: Int((Double(group.reduce(0) { $0 + $1.displacement }) / Double(count)).rounded()),
+            horizontalShift: Int((Double(group.reduce(0) { $0 + $1.x }) / Double(count)).rounded()),
+            confidence: group.reduce(0) { $0 + $1.confidence } / Float(count),
+            agreeingBandCount: group.count,
+            usedFullFrameFallback: usedFullFrameFallback
+        )
+    }
+
+    private static func verticalBands(width: Int, height: Int, count: Int) -> [CGRect] {
+        let safeCount = max(1, count)
+        let bandWidth = min(width, max(48, width / 3))
+        let maximumOrigin = max(0, width - bandWidth)
+        let origins = (0..<safeCount).map { index in
+            Int((Double(maximumOrigin) * Double(index) / Double(max(1, safeCount - 1))).rounded())
+        }
+        return Array(Set(origins)).sorted().map {
+            CGRect(x: $0, y: 0, width: bandWidth, height: height)
+        }
+    }
+}
+
 public enum ScrollingCaptureFailureCode: String, Error, Sendable, Equatable {
     case scrollTooFast = "SCROLL_TOO_FAST"
     case directionReversed = "DIRECTION_REVERSED"
@@ -756,14 +912,24 @@ public enum ScrollStitchMatcher {
         previous: CGImage,
         current: CGImage,
         requiredDirection: ScrollStitchDirection? = nil,
-        comparisonRange: Range<Int>? = nil
+        comparisonRange: Range<Int>? = nil,
+        expectedDisplacement: Int? = nil,
+        searchRadius: Int = 16,
+        maximumDifference: Double = 20
     ) -> ScrollStitchMatch? {
         guard previous.width == current.width, previous.height == current.height else { return nil }
 
         func candidate(_ direction: ScrollStitchDirection) -> ScrollStitchMatch? {
             let first = direction == .down ? previous : current
             let second = direction == .down ? current : previous
-            guard let result = bestOverlap(previous: first, current: second, comparisonRange: comparisonRange) else { return nil }
+            guard let result = bestOverlap(
+                previous: first,
+                current: second,
+                comparisonRange: comparisonRange,
+                expectedDisplacement: expectedDisplacement,
+                searchRadius: searchRadius,
+                maximumDifference: maximumDifference
+            ) else { return nil }
             return ScrollStitchMatch(
                 direction: direction,
                 overlap: result.overlap,
@@ -783,7 +949,10 @@ public enum ScrollStitchMatcher {
     private static func bestOverlap(
         previous: CGImage,
         current: CGImage,
-        comparisonRange: Range<Int>?
+        comparisonRange: Range<Int>?,
+        expectedDisplacement: Int?,
+        searchRadius: Int,
+        maximumDifference: Double
     ) -> (overlap: Int, difference: Double, peakRatio: Double)? {
         let maxOverlap = min(previous.height, current.height) * 98 / 100
         let minOverlap = min(max(40, min(previous.height, current.height) / 12), maxOverlap)
@@ -791,10 +960,22 @@ public enum ScrollStitchMatcher {
         guard let previousBuffer = StitchPixelBuffer(image: previous),
               let currentBuffer = StitchPixelBuffer(image: current) else { return nil }
 
-        var bestOverlap = minOverlap
+        let searchMinOverlap: Int
+        let searchMaxOverlap: Int
+        if let expectedDisplacement {
+            let expectedOverlap = previous.height - expectedDisplacement
+            searchMinOverlap = max(minOverlap, expectedOverlap - max(1, searchRadius))
+            searchMaxOverlap = min(maxOverlap, expectedOverlap + max(1, searchRadius))
+        } else {
+            searchMinOverlap = minOverlap
+            searchMaxOverlap = maxOverlap
+        }
+        guard searchMaxOverlap >= searchMinOverlap else { return nil }
+
+        var bestOverlap = searchMinOverlap
         var bestDifference = Double.greatestFiniteMagnitude
         let step = 1
-        for overlap in stride(from: minOverlap, through: maxOverlap, by: step) {
+        for overlap in stride(from: searchMinOverlap, through: searchMaxOverlap, by: step) {
             let difference = stripeDifference(previous: previousBuffer, current: currentBuffer, overlap: overlap, comparisonRange: comparisonRange)
             if difference < bestDifference {
                 bestOverlap = overlap
@@ -802,7 +983,7 @@ public enum ScrollStitchMatcher {
             }
         }
 
-        for overlap in max(minOverlap, bestOverlap - step)...min(maxOverlap, bestOverlap + step) {
+        for overlap in max(searchMinOverlap, bestOverlap - step)...min(searchMaxOverlap, bestOverlap + step) {
             let difference = stripeDifference(previous: previousBuffer, current: currentBuffer, overlap: overlap, comparisonRange: comparisonRange)
             if difference < bestDifference {
                 bestOverlap = overlap
@@ -810,7 +991,7 @@ public enum ScrollStitchMatcher {
             }
         }
         var secondDifference = Double.greatestFiniteMagnitude
-        for overlap in stride(from: minOverlap, through: maxOverlap, by: step)
+        for overlap in stride(from: searchMinOverlap, through: searchMaxOverlap, by: step)
         where abs(overlap - bestOverlap) > 2 {
             secondDifference = min(
                 secondDifference,
@@ -823,7 +1004,7 @@ public enum ScrollStitchMatcher {
             )
         }
         let peakRatio = secondDifference / max(bestDifference, 0.000_001)
-        return bestDifference < 20 ? (bestOverlap, bestDifference, peakRatio) : nil
+        return bestDifference < maximumDifference ? (bestOverlap, bestDifference, peakRatio) : nil
     }
 
     private static func stripeDifference(
@@ -863,6 +1044,7 @@ public enum ManualScrollFrameValidator {
         previous: CGImage,
         current: CGImage,
         requiredDirection: ScrollStitchDirection? = nil,
+        expectedDisplacement: Int? = nil,
         config: ScrollingCaptureConfig = .default
     ) -> ScrollStitchMatch? {
         var comparisonRange: Range<Int>?
@@ -872,12 +1054,54 @@ public enum ManualScrollFrameValidator {
             let matchingMaxX = layout.scrollingMaxX - (layout.rightFixedWidth > 0 ? edgeInset : 0)
             if matchingMaxX > matchingMinX { comparisonRange = matchingMinX..<matchingMaxX }
         }
-        guard let match = ScrollStitchMatcher.bestMatch(
+        let visionImages: (CGImage, CGImage)
+        if let comparisonRange,
+           let croppedPrevious = previous.cropping(to: CGRect(
+               x: comparisonRange.lowerBound,
+               y: 0,
+               width: comparisonRange.count,
+               height: previous.height
+           )),
+           let croppedCurrent = current.cropping(to: CGRect(
+               x: comparisonRange.lowerBound,
+               y: 0,
+               width: comparisonRange.count,
+               height: current.height
+           )) {
+            visionImages = (croppedPrevious, croppedCurrent)
+        } else {
+            visionImages = (previous, current)
+        }
+        let visionEstimate = VisionScrollRegistrationEstimator.estimate(
+            previous: visionImages.0,
+            current: visionImages.1,
+            requiredDirection: requiredDirection,
+            config: config
+        )
+        // Wheel deltas are the strongest local prior during manual capture. They
+        // prevent periodic rows or cards from snapping registration to a nearby
+        // repeated pattern; Vision remains the primary guide when no delta exists.
+        let guidedDisplacement = expectedDisplacement ?? visionEstimate?.displacementY
+        let guidedMatch = ScrollStitchMatcher.bestMatch(
+            previous: previous,
+            current: current,
+            requiredDirection: requiredDirection,
+            comparisonRange: comparisonRange,
+            expectedDisplacement: guidedDisplacement,
+            searchRadius: expectedDisplacement == nil
+                ? config.visionSearchRadiusPixels
+                : max(config.visionSearchRadiusPixels, config.effectiveRegistrationEstimateTolerancePixels * 2),
+            maximumDifference: expectedDisplacement == nil
+                ? config.registrationMAEThreshold
+                : config.guidedRegistrationMAEThreshold
+        )
+        let match = guidedMatch ?? ScrollStitchMatcher.bestMatch(
             previous: previous,
             current: current,
             requiredDirection: requiredDirection,
             comparisonRange: comparisonRange
-        ) else { return nil }
+        )
+        guard let match else { return nil }
         let frameHeight = min(previous.height, current.height)
         let minimumOverlap = Int((Double(frameHeight) * config.manualMinimumOverlapRatio).rounded(.up))
         return match.overlap >= minimumOverlap ? match : nil
@@ -1030,6 +1254,7 @@ public enum RealtimeScrollRegistrationValidator {
             previous: previous,
             current: current,
             requiredDirection: requiredDirection,
+            expectedDisplacement: estimatedDisplacement,
             config: matchingConfig
         )
         guard let match = unrestricted else {
@@ -1038,6 +1263,7 @@ public enum RealtimeScrollRegistrationValidator {
                    previous: previous,
                    current: current,
                    requiredDirection: requiredDirection == .down ? .up : .down,
+                   expectedDisplacement: estimatedDisplacement,
                    config: matchingConfig
                ) {
                 let reverseDisplacement = frameHeight - reverseMatch.overlap
@@ -1075,10 +1301,7 @@ public enum RealtimeScrollRegistrationValidator {
         if !accepted {
             throw ScrollingCaptureFailureCode.registrationFailed
         }
-        let displacement = lowConfidence
-                && estimateDeviation <= config.effectiveRegistrationEstimateTolerancePixels
-            ? (estimate ?? measuredDisplacement)
-            : measuredDisplacement
+        let displacement = measuredDisplacement
         let finalOverlap = frameHeight - displacement
         guard !isManualScrolling
                 || Double(finalOverlap) / Double(frameHeight) >= config.manualMinimumOverlapRatio else {
@@ -1134,7 +1357,12 @@ public enum FidelityLayoutDetector {
             buffers: buffers,
             axisLength: first.height
         ) { lhs, rhs, row in
-            meanDifference(lhs, rhs, xRange: 0..<first.width, yRange: row..<(row + 1))
+            maximumHorizontalBlockDifference(
+                lhs,
+                rhs,
+                xRange: 0..<first.width,
+                yRange: row..<(row + 1)
+            )
         }
         let rowThreshold = adaptiveThreshold(profile: rowProfile, config: config)
         let rowStatic = closeSmallGaps(
@@ -1148,6 +1376,7 @@ public enum FidelityLayoutDetector {
         }
         try validateFixedEdges(
             staticMask: rowStatic,
+            differenceProfile: rowProfile,
             leading: top,
             trailing: bottom,
             maximumFixed: Int(Double(first.height) * config.layoutMaximumFixedRowRatio),
@@ -1185,6 +1414,7 @@ public enum FidelityLayoutDetector {
         ))
         try validateFixedEdges(
             staticMask: columnStatic,
+            differenceProfile: columnProfile,
             leading: left,
             trailing: right,
             minimumFixed: minimumColumn,
@@ -1250,6 +1480,7 @@ public enum FidelityLayoutDetector {
 
     private static func validateFixedEdges(
         staticMask: [Bool],
+        differenceProfile: [Double],
         leading: Int,
         trailing: Int,
         minimumFixed: Int = 3,
@@ -1287,7 +1518,11 @@ public enum FidelityLayoutDetector {
                 runStart = index
             } else if !isStatic, let start = runStart {
                 if index - start >= ambiguousMinimum,
-                   (start..<index).contains(where: { textureAt($0) >= config.layoutTextureVarianceThreshold }) {
+                   (start..<index).contains(where: { textureAt($0) >= config.layoutTextureVarianceThreshold }),
+                   percentile(
+                       Array(differenceProfile[start..<index]),
+                       fraction: 0.90
+                   ) <= config.layoutInteriorExactDifferenceThreshold {
                     print(
                         "[FidelityLayoutDetector] ambiguous internal \(axis) static range="
                             + "\(start)..<\(index)"
@@ -1297,6 +1532,16 @@ public enum FidelityLayoutDetector {
                 runStart = nil
             }
         }
+    }
+
+    private static func percentile(_ values: [Double], fraction: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let index = min(
+            sorted.count - 1,
+            max(0, Int((Double(sorted.count - 1) * fraction).rounded()))
+        )
+        return sorted[index]
     }
 
     private static func meanDifference(
@@ -1316,6 +1561,26 @@ public enum FidelityLayoutDetector {
             }
         }
         return count == 0 ? 0 : total / Double(count)
+    }
+
+    private static func maximumHorizontalBlockDifference(
+        _ lhs: StitchPixelBuffer,
+        _ rhs: StitchPixelBuffer,
+        xRange: Range<Int>,
+        yRange: Range<Int>
+    ) -> Double {
+        let blockCount = min(16, max(1, xRange.count))
+        var maximum = 0.0
+        for block in 0..<blockCount {
+            let lower = xRange.lowerBound + xRange.count * block / blockCount
+            let upper = xRange.lowerBound + xRange.count * (block + 1) / blockCount
+            guard upper > lower else { continue }
+            maximum = max(
+                maximum,
+                meanDifference(lhs, rhs, xRange: lower..<upper, yRange: yRange)
+            )
+        }
+        return maximum
     }
 
     private static func rowTexture(buffer: StitchPixelBuffer, row: Int) -> Double {
@@ -1431,13 +1696,20 @@ public struct ImageStitcher: Sendable {
             let estimate = pairIndex < injectedDisplacements.count
                 ? injectedDisplacements[pairIndex]
                 : nil
+            let visionEstimate = VisionScrollRegistrationEstimator.estimate(
+                previous: scrollingFrames[pairIndex],
+                current: scrollingFrames[pairIndex + 1],
+                requiredDirection: .down,
+                config: config
+            )
             registrations.append(try register(
                 previous: buffers[pairIndex],
                 next: buffers[pairIndex + 1],
                 pairIndex: pairIndex,
                 comparisonWidth: comparisonWidth,
                 estimatedDisplacement: estimate,
-                previousDisplacement: registrations.last?.displacementY
+                previousDisplacement: registrations.last?.displacementY,
+                visionEstimate: visionEstimate
             ))
         }
 
@@ -1522,7 +1794,8 @@ public struct ImageStitcher: Sendable {
         pairIndex: Int,
         comparisonWidth: Int,
         estimatedDisplacement: Int?,
-        previousDisplacement: Int?
+        previousDisplacement: Int?,
+        visionEstimate: VisionScrollOffsetEstimate?
     ) throws -> ImageStitchRegistration {
         let minDY = max(1, Int(Double(previous.height) * config.effectiveMinimumDisplacementRatio))
         let maxDY = min(previous.height - 2, Int(Double(previous.height) * config.maximumDisplacementRatio))
@@ -1544,8 +1817,11 @@ public struct ImageStitcher: Sendable {
         }
         let coarseCenters = candidates.sorted { $0.score < $1.score }.prefix(4).map(\.dy)
         let estimateCenter = estimatedDisplacement.map { min(max($0, minDY), maxDY) }
+        let visionCenter = visionEstimate.map { min(max($0.displacementY, minDY), maxDY) }
         var refinementOffsets = Set<Int>()
-        for center in coarseCenters + (estimateCenter.map { [$0] } ?? []) {
+        for center in coarseCenters
+            + (estimateCenter.map { [$0] } ?? [])
+            + (visionCenter.map { [$0] } ?? []) {
             let refineStart = max(minDY, center - config.refinementRadius)
             let refineEnd = min(maxDY, center + config.refinementRadius)
             if refineEnd >= refineStart {
@@ -1575,12 +1851,16 @@ public struct ImageStitcher: Sendable {
         let continuityDeviation = previousDisplacement.flatMap { previousDisplacement in
             best.map { abs($0.dy - previousDisplacement) }
         } ?? .max
+        let visionDeviation = visionCenter.flatMap { vision in
+            best.map { abs($0.dy - vision) }
+        } ?? .max
         let reliable = best != nil
             && best!.score <= config.registrationMAEThreshold
             && (
                 peakRatio >= config.effectiveRegistrationPeakRatioThreshold
                     || estimateDeviation <= config.effectiveRegistrationEstimateTolerancePixels
                     || continuityDeviation <= config.registrationContinuityTolerancePixels
+                    || visionDeviation <= config.visionAgreementTolerancePixels
             )
         let displacement: Int
         let usedEstimate: Bool
@@ -1610,7 +1890,7 @@ public struct ImageStitcher: Sendable {
             displacementY: displacement,
             overlap: overlap,
             seamRowInNextFrame: seam,
-            confidence: peakRatio,
+            confidence: max(peakRatio, 1 + Double(visionEstimate?.confidence ?? 0)),
             usedFallback: usedEstimate
         )
     }

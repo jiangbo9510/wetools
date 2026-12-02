@@ -21,9 +21,10 @@ let package = Package(
                 "LLMProviderStore.swift",
                 "OCRManager.swift",
                 "ScreenCaptureScreenshotService.swift",
+                "SnapzyScrollingCaptureController.swift",
                 "ScrollabilityProbeService.swift"
             ],
-            sources: ["ScrollProbeCore.swift"]
+            sources: ["ScrollProbeCore.swift", "SnapzyScrollingCaptureStitcher.swift"]
         ),
         .executableTarget(
             name: "ScrollProbeTest",

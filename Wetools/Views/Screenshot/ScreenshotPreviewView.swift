@@ -308,7 +308,13 @@ struct ScreenshotPreviewView: View {
             Button {
                 runOCR()
             } label: {
-                Image(systemName: "text.viewfinder")
+                    Group {
+                        if isRecognizing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "text.viewfinder")
+                        }
+                    }
                     .frame(width: 30, height: 30)
                 }
                 .disabled(isRecognizing)
@@ -369,11 +375,6 @@ struct ScreenshotPreviewView: View {
                 .help(localization.string("screenshot.detectQRCode"))
                 .toolbarTooltip("screenshot.detectQRCode", hoveredToolNameKey: $hoveredToolNameKey, localization: localization)
 
-                if isRecognizing {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
                 Divider().frame(height: 28)
 
                 Button {
@@ -399,7 +400,7 @@ struct ScreenshotPreviewView: View {
                     NSApp.keyWindow?.close()
                 } label: {
                     Image(systemName: "xmark")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.secondary)
                         .frame(width: 30, height: 30)
                 }
                 .help(localization.string("common.cancel"))
@@ -409,20 +410,20 @@ struct ScreenshotPreviewView: View {
                     copyImageAndClose()
                 } label: {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(.green)
                         .frame(width: 30, height: 30)
                 }
+                .buttonStyle(WetoolsToolButtonStyle(isPrimary: true))
                 .help(localization.string("screenshot.finishToClipboard"))
                 .toolbarTooltip("screenshot.finishToClipboard", hoveredToolNameKey: $hoveredToolNameKey, localization: localization)
         }
-        .buttonStyle(.borderless)
-        .font(.system(size: 16, weight: .medium))
+        .buttonStyle(WetoolsToolButtonStyle())
+        .font(.system(size: 15, weight: .medium))
         .controlSize(.large)
         .padding(.horizontal, 8)
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
         .frame(width: currentToolbarSize.width, height: Self.mainToolbarHeight)
         .contentShape(Rectangle())
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .wetoolsFloatingSurface()
     }
 
     @ViewBuilder
@@ -502,7 +503,7 @@ struct ScreenshotPreviewView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .wetoolsFloatingSurface()
     }
 
     private var textOptionsBar: some View {
@@ -527,11 +528,11 @@ struct ScreenshotPreviewView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .wetoolsFloatingSurface()
     }
 
     private static let standardTextFontSizes: [Double] = [12, 16, 24, 32, 48, 72, 96]
-    private static let mainToolbarHeight: CGFloat = 62
+    private static let mainToolbarHeight: CGFloat = 50
     private static let secondaryToolbarHeight: CGFloat = 42
     private static let toolbarSpacing: CGFloat = 8
     private static let expandedToolbarHeight =

@@ -24,14 +24,17 @@ final class JSONFileStore<Value: Codable> {
         }
     }
 
-    func save(_ value: Value) {
+    @discardableResult
+    func save(_ value: Value) -> Bool {
         do {
             let url = try fileURL()
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try encoder.encode(value)
             try data.write(to: url, options: [.atomic])
+            return true
         } catch {
             NSLog("Failed to save \(fileName): \(error.localizedDescription)")
+            return false
         }
     }
 

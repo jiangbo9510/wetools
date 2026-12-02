@@ -3,6 +3,8 @@ import ApplicationServices
 import Carbon
 import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 @MainActor
 final class ClipboardManager: ObservableObject {
@@ -10,7 +12,10 @@ final class ClipboardManager: ObservableObject {
 
     private let settings: AppSettings
     private let store = JSONFileStore<ClipboardHistorySnapshot>(fileName: "clipboard-history.json")
+    private let storageQueue = DispatchQueue(label: "Wetools.Clipboard.Storage", qos: .utility)
     private var timer: Timer?
+    private var pasteTask: Task<Void, Never>?
+    private var historyGeneration = 0
     private var lastChangeCount = NSPasteboard.general.changeCount
 
     init(settings: AppSettings) {
@@ -22,7 +27,7 @@ final class ClipboardManager: ObservableObject {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
-                self?.pollPasteboard()
+                self?.refreshPasteboard()
             }
         }
     }
@@ -30,45 +35,53 @@ final class ClipboardManager: ObservableObject {
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        pasteTask?.cancel()
+    }
+
+    func flushPendingStorage() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let queue = storageQueue
+            queue.async {
+                // Publish completed clipboard captures before waiting for their writes.
+                DispatchQueue.main.async {
+                    queue.async { continuation.resume() }
+                }
+            }
+        }
     }
 
     func delete(_ item: ClipboardItem) {
-        if let imagePath = item.imagePath {
-            try? FileManager.default.removeItem(atPath: imagePath)
-        }
         items.removeAll { $0.id == item.id }
-        persist()
+        persist(removing: [item])
     }
 
     func clear() {
-        for item in items {
-            if let imagePath = item.imagePath {
-                try? FileManager.default.removeItem(atPath: imagePath)
-            }
-        }
+        historyGeneration += 1
+        let removed = items
         items.removeAll()
-        persist()
+        persist(removing: removed)
     }
 
-    func writeToPasteboard(_ item: ClipboardItem) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-
+    private func writeToPasteboard(_ item: ClipboardItem) -> Bool {
+        let object: NSPasteboardWriting
         switch item.kind {
         case .text:
-            if let text = item.text {
-                pasteboard.setString(text, forType: .string)
-            }
+            guard let text = item.text else { return false }
+            object = text as NSString
         case .image:
             guard let imagePath = item.imagePath,
-                  let image = NSImage(contentsOfFile: imagePath) else { return }
-            pasteboard.writeObjects([image])
+                  let image = NSImage(contentsOfFile: imagePath) else { return false }
+            object = image
         case .file:
-            guard let filePath = item.filePath else { return }
-            pasteboard.writeObjects([URL(fileURLWithPath: filePath) as NSURL])
+            guard let filePath = item.filePath else { return false }
+            object = URL(fileURLWithPath: filePath) as NSURL
         }
 
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let didWrite = pasteboard.writeObjects([object])
         lastChangeCount = pasteboard.changeCount
+        return didWrite
     }
 
     func paste(_ item: ClipboardItem, autoPaste: Bool) {
@@ -76,20 +89,28 @@ final class ClipboardManager: ObservableObject {
     }
 
     func paste(_ item: ClipboardItem, autoPaste: Bool, targetApplication: NSRunningApplication?) {
-        writeToPasteboard(item)
+        pasteTask?.cancel()
+        guard writeToPasteboard(item) else { return }
         promoteToMostRecent(item)
         guard autoPaste else { return }
         guard ensureAccessibilityPermissionForAutoPaste() else { return }
+        let pasteboardVersion = lastChangeCount
 
-        if let targetApplication {
-            targetApplication.activate(options: [.activateIgnoringOtherApps])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                self.simulateCommandV(targetApplication: targetApplication)
+        pasteTask = Task { @MainActor [weak self] in
+            if let targetApplication, !targetApplication.isActive {
+                targetApplication.activate(options: [.activateIgnoringOtherApps])
+                for _ in 0..<16 {
+                    if targetApplication.isActive { break }
+                    do {
+                        try await Task.sleep(nanoseconds: 25_000_000)
+                    } catch {
+                        return
+                    }
+                }
+                guard targetApplication.isActive else { return }
             }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                self.simulateCommandV()
-            }
+            guard !Task.isCancelled, NSPasteboard.general.changeCount == pasteboardVersion else { return }
+            self?.simulateCommandV(targetApplication: targetApplication)
         }
     }
 
@@ -107,112 +128,99 @@ final class ClipboardManager: ObservableObject {
         return false
     }
 
-    private func pollPasteboard() {
+    func refreshPasteboard() {
         let pasteboard = NSPasteboard.general
         guard pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
 
         if let fileURL = readFileURL(from: pasteboard) {
-            addFile(fileURL)
+            enqueue(.file(fileURL))
             return
         }
 
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            addText(text)
+            enqueue(.text(text))
             return
         }
 
-        if let image = readImage(from: pasteboard) {
-            addImage(image)
+        if let data = readImageData(from: pasteboard) {
+            enqueue(.image(data))
         }
     }
 
-    private func addText(_ text: String) {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return }
-        let hash = sha256(Data(normalized.utf8))
-        guard items.first?.contentHash != hash else { return }
-
-        items.removeAll { $0.contentHash == hash }
-        items.insert(ClipboardItem(
-            id: UUID(),
-            kind: .text,
-            preview: normalized.previewText,
-            text: text,
-            imagePath: nil,
-            filePath: nil,
-            fileType: nil,
-            contentHash: hash,
-            createdAt: Date()
-        ), at: 0)
-        trimIfNeeded()
-        persist()
+    private enum Payload: Sendable {
+        case text(String)
+        case file(URL)
+        case image(Data)
     }
 
-    private func addImage(_ image: NSImage) {
-        guard let data = image.pngData else { return }
-        let hash = sha256(data)
-        guard items.first?.contentHash != hash else { return }
-
-        items.removeAll { $0.contentHash == hash }
-
-        do {
-            let imageURL = try imageDirectory().appendingPathComponent("\(hash).png")
-            try data.write(to: imageURL, options: [.atomic])
-            items.insert(ClipboardItem(
-                id: UUID(),
-                kind: .image,
-                preview: "Image",
-                text: nil,
-                imagePath: imageURL.path,
-                filePath: nil,
-                fileType: nil,
-                contentHash: hash,
-                createdAt: Date()
-            ), at: 0)
-            trimIfNeeded()
-            persist()
-        } catch {
-            NSLog("Failed to store clipboard image: \(error.localizedDescription)")
-        }
-    }
-
-
-    private func addFile(_ url: URL) {
-        let path = url.path
-        guard !path.isEmpty else { return }
-        let hash = sha256(Data(path.utf8))
-        guard items.first?.contentHash != hash else { return }
-
-        items.removeAll { $0.contentHash == hash }
-        items.insert(ClipboardItem(
-            id: UUID(),
-            kind: .file,
-            preview: url.lastPathComponent,
-            text: nil,
-            imagePath: nil,
-            filePath: path,
-            fileType: url.pathExtension.lowercased(),
-            contentHash: hash,
-            createdAt: Date()
-        ), at: 0)
-        trimIfNeeded()
-        persist()
-    }
-
-    private func readImage(from pasteboard: NSPasteboard) -> NSImage? {
-        if let objects = pasteboard.readObjects(forClasses: [NSImage.self], options: nil),
-           let image = objects.first as? NSImage {
-            return image
-        }
-
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
-            if let data = pasteboard.data(forType: type), let image = NSImage(data: data) {
-                return image
+    private func enqueue(_ payload: Payload) {
+        let generation = historyGeneration
+        let timestamp = Date()
+        storageQueue.async { [self] in
+            guard let item = Self.makeItem(payload, timestamp: timestamp) else { return }
+            DispatchQueue.main.async {
+                guard generation == self.historyGeneration, self.items.first?.contentHash != item.contentHash else {
+                    self.removeImageFiles([item.imagePath].compactMap { $0 })
+                    return
+                }
+                let limit = max(1, self.settings.maxClipboardHistory)
+                let previous = self.items
+                let next = [item] + previous.filter { $0.contentHash != item.contentHash }.prefix(limit - 1)
+                self.items = next
+                let retained = Set(next.map(\.id))
+                self.persist(removing: previous.filter { !retained.contains($0.id) })
             }
         }
+    }
 
-        return nil
+    private nonisolated static func makeItem(_ payload: Payload, timestamp: Date) -> ClipboardItem? {
+        var item = ClipboardItem(id: UUID(), kind: .text, preview: "", text: nil, imagePath: nil,
+                                 filePath: nil, fileType: nil, contentHash: "", createdAt: timestamp)
+        switch payload {
+        case .text(let text):
+            let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty else { return nil }
+            item.text = text
+            item.preview = normalized.previewText
+            item.contentHash = sha256(Data(normalized.utf8))
+        case .file(let url):
+            guard !url.path.isEmpty else { return nil }
+            item.kind = .file
+            item.preview = url.lastPathComponent
+            item.filePath = url.path
+            item.fileType = url.pathExtension.lowercased()
+            item.contentHash = sha256(Data(url.path.utf8))
+        case .image(let data):
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+            let png = NSMutableData()
+            guard let encoder = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            CGImageDestinationAddImage(encoder, image, nil)
+            guard CGImageDestinationFinalize(encoder) else { return nil }
+            do {
+                let url = try imageDirectory().appendingPathComponent("\(item.id.uuidString).png")
+                try png.write(to: url, options: .atomic)
+                item.kind = .image
+                item.preview = "Image"
+                item.imagePath = url.path
+                item.contentHash = sha256(png as Data)
+            } catch {
+                NSLog("Failed to store clipboard image: %@", error.localizedDescription)
+                return nil
+            }
+        }
+        return item
+    }
+
+    private func readImageData(from pasteboard: NSPasteboard) -> Data? {
+        let types = [NSPasteboard.PasteboardType.png, .tiff, .init(UTType.jpeg.identifier), .init(UTType.heic.identifier)]
+        for type in types {
+            if let data = pasteboard.data(forType: type) { return data }
+        }
+        return (pasteboard.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage)?.tiffRepresentation
     }
 
 
@@ -232,31 +240,40 @@ final class ClipboardManager: ObservableObject {
         return nil
     }
 
-    private func trimIfNeeded() {
-        let maxItems = max(1, settings.maxClipboardHistory)
-        guard items.count > maxItems else { return }
-        let removed = items.suffix(from: maxItems)
-        for item in removed {
-            if let imagePath = item.imagePath {
-                try? FileManager.default.removeItem(atPath: imagePath)
-            }
-        }
-        items = Array(items.prefix(maxItems))
-    }
-
     private func promoteToMostRecent(_ item: ClipboardItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        var promotedItem = items.remove(at: index)
+        var next = items
+        var promotedItem = next.remove(at: index)
         promotedItem.createdAt = Date()
-        items.insert(promotedItem, at: 0)
+        next.insert(promotedItem, at: 0)
+        items = next
         persist()
     }
 
-    private func persist() {
-        store.save(ClipboardHistorySnapshot(items: items))
+    private func persist(removing removed: [ClipboardItem] = []) {
+        let snapshot = ClipboardHistorySnapshot(items: items)
+        let activePaths = Set(items.compactMap(\.imagePath))
+        let removedPaths = removed.compactMap(\.imagePath).filter { !activePaths.contains($0) }
+        let store = self.store
+        storageQueue.async {
+            if store.save(snapshot) {
+                Self.deleteFiles(removedPaths)
+            }
+        }
     }
 
-    private func imageDirectory() throws -> URL {
+    private func removeImageFiles(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        storageQueue.async { Self.deleteFiles(paths) }
+    }
+
+    private nonisolated static func deleteFiles(_ paths: [String]) {
+        for path in paths {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    private nonisolated static func imageDirectory() throws -> URL {
         let baseURL = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -268,7 +285,7 @@ final class ClipboardManager: ObservableObject {
         return directory
     }
 
-    private func sha256(_ data: Data) -> String {
+    private nonisolated static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -293,15 +310,5 @@ private extension String {
         let compact = replacingOccurrences(of: "\n", with: " ")
         if compact.count <= 80 { return compact }
         return String(compact.prefix(80)) + "..."
-    }
-}
-
-private extension NSImage {
-    var pngData: Data? {
-        guard let tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffRepresentation) else {
-            return nil
-        }
-        return bitmap.representation(using: .png, properties: [:])
     }
 }

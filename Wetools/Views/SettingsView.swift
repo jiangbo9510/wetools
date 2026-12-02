@@ -27,8 +27,8 @@ struct SettingsView: View {
                     Label(localization.string("settings.tab.ocr"), systemImage: "text.viewfinder")
                 }
         }
-        .padding(20)
-        .frame(minWidth: 760, minHeight: 620)
+        .padding(14)
+        .frame(minWidth: 540, minHeight: 460)
         .onAppear {
             localization.language = settings.appLanguage
         }
@@ -96,7 +96,7 @@ struct SettingsView: View {
     }
 
     private var permissionsView: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        Form {
             PermissionStatusView(
                 title: localization.string("permission.screenRecording"),
                 isGranted: permissionManager.hasScreenRecordingPermission,
@@ -126,9 +126,8 @@ struct SettingsView: View {
 
             Button(localization.string("permission.refresh"), action: permissionManager.refresh)
 
-            Spacer()
         }
-        .padding(.top, 12)
+        .formStyle(.grouped)
     }
 
     private var ocrView: some View {

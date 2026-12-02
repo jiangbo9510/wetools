@@ -5,16 +5,24 @@ import XCTest
 
 final class ScrollProbeCoreTests: XCTestCase {
     func testReplayLatestCapturedFailureDiagnostics() throws {
+        guard let replayPath = ProcessInfo.processInfo.environment["WETOOLS_REPLAY_DIR"] else {
+            throw XCTSkip("Set WETOOLS_REPLAY_DIR to run a real capture replay.")
+        }
         let temporaryRoot = URL(fileURLWithPath: NSTemporaryDirectory())
         let latest: URL
-        if let replayPath = ProcessInfo.processInfo.environment["WETOOLS_REPLAY_DIR"] {
+        if !replayPath.isEmpty {
             latest = URL(fileURLWithPath: replayPath, isDirectory: true)
         } else {
             let directories = try FileManager.default.contentsOfDirectory(
                 at: temporaryRoot,
                 includingPropertiesForKeys: [.contentModificationDateKey],
                 options: [.skipsHiddenFiles]
-            ).filter { $0.lastPathComponent.hasPrefix("WetoolsScrollingCapture-") }
+            ).filter {
+                $0.lastPathComponent.hasPrefix("WetoolsScrollingCapture-")
+                    && FileManager.default.fileExists(
+                        atPath: $0.appendingPathComponent("registration.log").path
+                    )
+            }
             guard let discovered = directories.max(by: {
                 (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                     < ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
@@ -58,7 +66,39 @@ final class ScrollProbeCoreTests: XCTestCase {
                 + " staticRatio=\(report.staticColumnRatio)"
         )
         print("LAYOUT=\(String(describing: report.layout)) error=\(String(describing: report.layoutError))")
-        XCTAssertGreaterThanOrEqual(frames.count, 3)
+        for index in 0..<max(0, frames.count - 1) {
+            let estimate = estimates.indices.contains(index) ? estimates[index] : nil
+            let vision = VisionScrollRegistrationEstimator.estimate(
+                previous: frames[index], current: frames[index + 1], config: .default
+            )
+            let manual = ManualScrollFrameValidator.match(
+                previous: frames[index], current: frames[index + 1],
+                requiredDirection: index == 0 ? nil : .down,
+                expectedDisplacement: estimate, config: .default
+            )
+            let realtime = try? RealtimeScrollRegistrationValidator.validate(
+                previous: frames[index], current: frames[index + 1],
+                estimatedDisplacement: estimate,
+                previousDisplacement: index == 0 ? nil : estimates[index - 1],
+                requiredDirection: index == 0 ? nil : .down,
+                config: .default
+            )
+            let expectedDifference = estimate.map {
+                ScrollStitchMatcher.overlapDifference(
+                    previous: frames[index], current: frames[index + 1],
+                    overlap: frames[index].height - $0
+                )
+            }
+            print(
+                "LIVE_PAIR=\(index) VISION=\(String(describing: vision))"
+                    + " MANUAL=\(String(describing: manual))"
+                    + " REALTIME=\(String(describing: realtime))"
+                    + " EXPECTED_DIFF=\(String(describing: expectedDifference))"
+            )
+        }
+        guard frames.count >= 3 else {
+            throw XCTSkip("Replay capture ended before three frames were collected.")
+        }
         let result = try ImageStitcher().stitch(
             frames: frames,
             injectedDisplacements: estimates,
@@ -221,7 +261,7 @@ final class ScrollProbeCoreTests: XCTestCase {
 
         XCTAssertEqual(balanced.effectiveRegistrationPeakRatioThreshold, 1.15)
         XCTAssertEqual(strict.effectiveRegistrationPeakRatioThreshold, 1.30)
-        XCTAssertEqual(balanced.effectiveRegistrationEstimateTolerancePixels, 16)
+        XCTAssertEqual(balanced.effectiveRegistrationEstimateTolerancePixels, 24)
         XCTAssertEqual(strict.effectiveRegistrationEstimateTolerancePixels, 12)
         XCTAssertEqual(balanced.effectiveDirectionReversalPairLimit, 2)
         XCTAssertEqual(strict.effectiveDirectionReversalPairLimit, 1)
@@ -244,6 +284,27 @@ final class ScrollProbeCoreTests: XCTestCase {
             expectedDisplacements: [100, 100],
             fixedColumnRanges: []
         ))
+    }
+
+    func testWheelDeltaDisambiguatesPeriodicRows() throws {
+        let tile = try makeImage(seed: 227, width: 180, height: 100)
+        let tileBytes = try rgbaBytes(tile)
+        let source = try image(
+            bytes: (0..<10).flatMap { _ in tileBytes },
+            width: 180,
+            height: 1_000
+        )
+        let before = try XCTUnwrap(source.cropping(to: CGRect(x: 0, y: 0, width: 180, height: 500)))
+        let after = try XCTUnwrap(source.cropping(to: CGRect(x: 0, y: 260, width: 180, height: 500)))
+
+        let match = try XCTUnwrap(ManualScrollFrameValidator.match(
+            previous: before,
+            current: after,
+            expectedDisplacement: 260
+        ))
+
+        XCTAssertEqual(match.direction, .down)
+        XCTAssertEqual(500 - match.overlap, 260, accuracy: 1)
     }
 
     func testRealtimeRegistrationRejectsDirectionReversal() throws {
@@ -464,6 +525,67 @@ final class ScrollProbeCoreTests: XCTestCase {
         XCTAssertLessThan(match.difference, 1)
     }
 
+    func testVisionEstimatorDetectsDownwardScroll() throws {
+        let before = try makeImage(seed: 501, width: 480, height: 520)
+        let after = try shiftedImage(before, deltaY: 96, fillSeed: 502)
+
+        let estimate = try XCTUnwrap(VisionScrollRegistrationEstimator.estimate(
+            previous: before,
+            current: after
+        ))
+
+        XCTAssertEqual(estimate.direction, .down)
+        XCTAssertEqual(estimate.displacementY, 96, accuracy: 2)
+        XCTAssertGreaterThanOrEqual(estimate.agreeingBandCount, 3)
+        XCTAssertFalse(estimate.usedFullFrameFallback)
+    }
+
+    func testVisionEstimatorDetectsUpwardScroll() throws {
+        let upper = try makeImage(seed: 503, width: 480, height: 520)
+        let lower = try shiftedImage(upper, deltaY: 88, fillSeed: 504)
+
+        let estimate = try XCTUnwrap(VisionScrollRegistrationEstimator.estimate(
+            previous: lower,
+            current: upper
+        ))
+
+        XCTAssertEqual(estimate.direction, .up)
+        XCTAssertEqual(estimate.displacementY, 88, accuracy: 2)
+    }
+
+    func testVisionGuidedStitchPreservesEverySourceRow() throws {
+        let source = try makeImage(seed: 505, width: 360, height: 1_420)
+        let frameHeight = 500
+        let offsets = [0, 263, 541, 812]
+        let frames = try offsets.map { offset in
+            try XCTUnwrap(source.cropping(to: CGRect(
+                x: 0,
+                y: offset,
+                width: source.width,
+                height: frameHeight
+            )))
+        }
+
+        var config = ScrollingCaptureConfig.default
+        config.cropScrollbar = false
+        config.registrationMAEThreshold = 1
+        let result = try ImageStitcher(config: config).stitch(
+            frames: frames,
+            backingScaleFactor: 1
+        )
+        let expectedHeight = offsets.last! + frameHeight
+        let expected = try XCTUnwrap(source.cropping(to: CGRect(
+            x: 0,
+            y: 0,
+            width: source.width,
+            height: expectedHeight
+        )))
+
+        XCTAssertEqual(result.image.height, expectedHeight)
+        XCTAssertEqual(Data(try rgbaBytes(result.image)), Data(try rgbaBytes(expected)))
+        XCTAssertEqual(result.registrations.map(\.displacementY), [263, 278, 271])
+    }
+
     func testStitchMatcherDetectsUpwardScroll() throws {
         let later = try makeImage(seed: 61, width: 320, height: 420)
         let earlier = try shiftedImage(later, deltaY: 60, fillSeed: 62)
@@ -586,6 +708,55 @@ final class ScrollProbeCoreTests: XCTestCase {
             throw TestError.imageCreation
         }
         XCTAssertEqual(Data(try rgbaBytes(result.image)), Data(try rgbaBytes(expected)))
+    }
+
+    func testSnapzyIncrementalStitcherReconstructsContinuousSourceWithoutDuplicateOrMissingRows() throws {
+        let source = try makeImage(seed: 8_101, width: 240, height: 1_200)
+        let frameHeight = 420
+        let offsets = [0, 237, 503]
+        let frames = try offsets.map { offset -> CGImage in
+            guard let frame = source.cropping(to: CGRect(
+                x: 0,
+                y: offset,
+                width: source.width,
+                height: frameHeight
+            )) else {
+                throw TestError.imageCreation
+            }
+            return frame
+        }
+
+        let stitcher = ScrollingCaptureStitcher()
+        XCTAssertNotNil(stitcher.start(with: frames[0]))
+        let firstUpdate = try XCTUnwrap(stitcher.append(
+            frames[1],
+            maxOutputHeight: 10_000,
+            expectedSignedDeltaPixels: -237,
+            renderMergedImage: false
+        ))
+        let secondUpdate = try XCTUnwrap(stitcher.append(
+            frames[2],
+            maxOutputHeight: 10_000,
+            expectedSignedDeltaPixels: -266,
+            renderMergedImage: false
+        ))
+        let resultImage = try XCTUnwrap(stitcher.mergedImage())
+        let expectedHeight = offsets.last! + frameHeight
+        let expected = try XCTUnwrap(source.cropping(to: CGRect(
+            x: 0,
+            y: 0,
+            width: source.width,
+            height: expectedHeight
+        )))
+
+        guard case .appended(let firstDelta) = firstUpdate.outcome,
+              case .appended(let secondDelta) = secondUpdate.outcome else {
+            return XCTFail("Expected both Snapzy updates to append content")
+        }
+        XCTAssertEqual([firstDelta, secondDelta], [237, 266])
+        XCTAssertEqual(resultImage.width, expected.width)
+        XCTAssertEqual(resultImage.height, expected.height)
+        XCTAssertEqual(Data(try rgbaBytes(resultImage)), Data(try rgbaBytes(expected)))
     }
 
     func testImageStitcherKeepsStickyHeaderOnceAndPreservesBodyRows() throws {

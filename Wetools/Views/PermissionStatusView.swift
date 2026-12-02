@@ -24,8 +24,10 @@ struct PermissionStatusView: View {
 
             Spacer()
 
-            Button(actionTitle, action: action)
-                .disabled(isGranted)
+            if !isGranted {
+                Button(actionTitle, action: action)
+                    .controlSize(.small)
+            }
         }
         .padding(.vertical, 6)
     }

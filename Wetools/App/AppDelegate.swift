@@ -16,8 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem?
     private var settingsWindowController: NSWindowController?
-    private var clipboardHistoryWindowController: NSWindowController?
-    private weak var clipboardPasteTargetApp: NSRunningApplication?
+    private var clipboardHistoryPanel: ClipboardHistoryPanel?
+    private var clipboardPresentationTask: Task<Void, Never>?
+    private var clipboardPasteTargetApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -28,15 +29,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        clipboardPresentationTask?.cancel()
         hotKeyManager.unregisterAll()
         clipboardManager.stopMonitoring()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        clipboardManager.stopMonitoring()
+        Task { @MainActor in
+            await clipboardManager.flushPendingStorage()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     private func configureMenuBar() {
-        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "bolt.circle", accessibilityDescription: "Wetools")
-        item.button?.imagePosition = .imageLeading
-        item.button?.title = "Wetools"
+        item.button?.toolTip = "Wetools"
 
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: localization.string("action.screenshotTool"), action: #selector(openScreenshotTool), keyEquivalent: ""))
@@ -48,6 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         for menuItem in menu.items {
             menuItem.target = self
+            let symbol: String?
+            switch menuItem.action {
+            case #selector(openScreenshotTool): symbol = "viewfinder"
+            case #selector(triggerClipboardHistory): symbol = "clipboard"
+            case #selector(openSettings): symbol = "gearshape"
+            default: symbol = nil
+            }
+            if let symbol {
+                menuItem.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            }
         }
 
         item.menu = menu
@@ -57,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureHotKeys() {
         hotKeyManager.onScreenshot = { [weak self] in self?.triggerScreenshot() }
         hotKeyManager.onClipboardHistory = { [weak self] in self?.triggerClipboardHistory() }
+        hotKeyManager.onDismissClipboardHistory = { [weak self] in self?.dismissClipboardHistory() }
         hotKeyManager.registerAll()
 
         settings.onChange = { [weak self] in
@@ -69,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettings() {
+        dismissClipboardHistory()
         if settingsWindowController == nil {
             let view = SettingsView(
                 settings: settings,
@@ -78,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let hostingController = NSHostingController(rootView: view)
             let window = EscapeClosingWindow(contentViewController: hostingController)
             window.title = localization.string("settings.title")
-            window.setContentSize(NSSize(width: 620, height: 560))
+            window.setContentSize(NSSize(width: 620, height: 490))
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
             settingsWindowController = NSWindowController(window: window)
@@ -89,12 +111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func triggerScreenshot() {
-        NSLog("Screenshot hot key triggered")
+        dismissClipboardHistory()
         screenshotManager.startCaptureTool()
     }
 
     @objc private func openScreenshotTool() {
-        screenshotManager.startCaptureTool()
+        triggerScreenshot()
     }
 
     @objc private func triggerClipboardHistory() {
@@ -118,46 +140,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showClipboardHistory() {
+        guard clipboardPresentationTask == nil, clipboardHistoryPanel?.isVisible != true else { return }
         let frontmostApp = NSWorkspace.shared.frontmostApplication
-        if frontmostApp?.bundleIdentifier != Bundle.main.bundleIdentifier {
-            clipboardPasteTargetApp = frontmostApp
-        }
+        clipboardPasteTargetApp = frontmostApp
+        clipboardManager.refreshPasteboard()
+        let pointer = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        guard let primaryTop = screens.first?.frame.maxY else { return }
+        let pid = frontmostApp?.processIdentifier
+        hotKeyManager.setClipboardEscapeEnabled(true)
 
-        if clipboardHistoryWindowController == nil {
-            let panel = ClipboardHistoryPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 360, height: 320),
-                styleMask: [.nonactivatingPanel],
-                backing: .buffered,
-                defer: false
+        let focusLookup = Task.detached(priority: .userInitiated) {
+            pid.flatMap { ClipboardHistoryPlacement.focusedFrame(processID: $0, primaryTop: primaryTop) }
+        }
+        clipboardPresentationTask = Task { @MainActor [weak self] in
+            let focusedFrame = await focusLookup.value
+            guard let self, !Task.isCancelled else { return }
+            clipboardPresentationTask = nil
+            let frame = ClipboardHistoryPlacement.frame(
+                visibleFrames: screens.map(\.visibleFrame),
+                focusedFrame: focusedFrame,
+                pointer: pointer
             )
-            panel.title = localization.string("clipboard.history")
-            panel.isFloatingPanel = true
-            panel.level = .floating
-            panel.isReleasedWhenClosed = false
-            clipboardHistoryWindowController = NSWindowController(window: panel)
+            let panel = clipboardHistoryPanel ?? makeClipboardHistoryPanel()
+            panel.setFrame(frame, display: false)
+            panel.makeKeyAndOrderFront(nil)
         }
+    }
 
-        if let window = clipboardHistoryWindowController?.window {
-            window.contentView = NSHostingView(rootView: ClipboardHistoryPanelView(
-                clipboardManager: clipboardManager,
-                settings: settings,
-                localization: localization,
-                onClose: { [weak window] in
-                    window?.orderOut(nil)
-                },
-                pasteTargetApplication: { [weak self] in
-                    self?.clipboardPasteTargetApp
-                },
-                onSettings: { [weak self, weak window] in
-                    window?.orderOut(nil)
-                    self?.openSettings()
-                }
-            ))
-            let mouse = NSEvent.mouseLocation
-            window.setFrameOrigin(NSPoint(x: mouse.x - window.frame.width / 2, y: mouse.y - window.frame.height + 24))
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-        }
+    private func makeClipboardHistoryPanel() -> ClipboardHistoryPanel {
+        let panel = ClipboardHistoryPanel(
+            contentRect: NSRect(origin: .zero, size: ClipboardHistoryPlacement.preferredSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = localization.string("clipboard.history")
+        panel.titleVisibility = .hidden
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.isReleasedWhenClosed = false
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.onHide = { [weak self] in self?.hotKeyManager.setClipboardEscapeEnabled(false) }
+        let hostingView = NSHostingView(rootView: ClipboardHistoryPanelView(
+            clipboardManager: clipboardManager,
+            localization: localization,
+            onClose: { [weak self] in self?.dismissClipboardHistory() },
+            pasteTargetApplication: { [weak self] in self?.clipboardPasteTargetApp },
+            onSettings: { [weak self] in self?.openSettings() }
+        ))
+        hostingView.sizingOptions = []
+        panel.contentView = hostingView
+        clipboardHistoryPanel = panel
+        return panel
+    }
+
+    private func dismissClipboardHistory() {
+        clipboardPresentationTask?.cancel()
+        clipboardPresentationTask = nil
+        clipboardHistoryPanel?.orderOut(nil)
+        hotKeyManager.setClipboardEscapeEnabled(false)
     }
 }
 
@@ -186,55 +231,6 @@ private final class EscapeClosingWindow: NSWindow {
             guard Int(event.keyCode) == kVK_Escape else { return }
             DispatchQueue.main.async {
                 self?.close()
-            }
-        }
-    }
-
-    private func removeEscapeMonitors() {
-        if let localEscapeMonitor {
-            NSEvent.removeMonitor(localEscapeMonitor)
-            self.localEscapeMonitor = nil
-        }
-        if let globalEscapeMonitor {
-            NSEvent.removeMonitor(globalEscapeMonitor)
-            self.globalEscapeMonitor = nil
-        }
-    }
-}
-
-private final class ClipboardHistoryPanel: NSPanel {
-    private var localEscapeMonitor: Any?
-    private var globalEscapeMonitor: Any?
-
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
-
-    override func makeKeyAndOrderFront(_ sender: Any?) {
-        super.makeKeyAndOrderFront(sender)
-        installEscapeMonitors()
-    }
-
-    override func orderOut(_ sender: Any?) {
-        removeEscapeMonitors()
-        super.orderOut(sender)
-    }
-
-    override func close() {
-        removeEscapeMonitors()
-        super.close()
-    }
-
-    private func installEscapeMonitors() {
-        guard localEscapeMonitor == nil, globalEscapeMonitor == nil else { return }
-        localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard Int(event.keyCode) == kVK_Escape else { return event }
-            self?.orderOut(nil)
-            return nil
-        }
-        globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard Int(event.keyCode) == kVK_Escape else { return }
-            DispatchQueue.main.async {
-                self?.orderOut(nil)
             }
         }
     }

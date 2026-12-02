@@ -7,13 +7,17 @@ final class HotKeyManager {
     enum HotKeyAction: UInt32, CaseIterable {
         case screenshot = 1
         case clipboardHistory = 2
+        case dismissClipboardHistory = 3
     }
 
     var onScreenshot: (() -> Void)?
     var onClipboardHistory: (() -> Void)?
+    var onDismissClipboardHistory: (() -> Void)?
 
     private weak var settings: AppSettings?
     private var registeredRefs: [EventHotKeyRef] = []
+    private var clipboardEscapeRef: EventHotKeyRef?
+    private var fallbackActions: Set<HotKeyAction> = []
     private var eventHandler: EventHandlerRef?
     private var fallbackGlobalMonitor: Any?
     private var fallbackLocalMonitor: Any?
@@ -28,6 +32,7 @@ final class HotKeyManager {
             UnregisterEventHotKey(ref)
         }
         MainActor.assumeIsolated {
+            setClipboardEscapeEnabled(false)
             removeFallbackMonitors()
         }
         if let eventHandler {
@@ -37,19 +42,37 @@ final class HotKeyManager {
 
     func registerAll() {
         guard let settings else { return }
-        unregisterAll()
+        unregisterConfiguredHotKeys()
 
         register(settings.screenshotHotKey, action: .screenshot)
         register(settings.clipboardHistoryHotKey, action: .clipboardHistory)
-        installFallbackMonitors()
+        if !fallbackActions.isEmpty {
+            installFallbackMonitors()
+        }
     }
 
     func unregisterAll() {
+        unregisterConfiguredHotKeys()
+        setClipboardEscapeEnabled(false)
+    }
+
+    private func unregisterConfiguredHotKeys() {
         for ref in registeredRefs {
             UnregisterEventHotKey(ref)
         }
         registeredRefs.removeAll()
+        fallbackActions.removeAll()
         removeFallbackMonitors()
+    }
+
+    func setClipboardEscapeEnabled(_ enabled: Bool) {
+        if enabled, clipboardEscapeRef == nil {
+            let id = EventHotKeyID(signature: OSType(UInt32("WTLS".fourCharCode)), id: HotKeyAction.dismissClipboardHistory.rawValue)
+            RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &clipboardEscapeRef)
+        } else if !enabled, let clipboardEscapeRef {
+            UnregisterEventHotKey(clipboardEscapeRef)
+            self.clipboardEscapeRef = nil
+        }
     }
 
     private func register(_ hotKey: HotKey, action: HotKeyAction) {
@@ -61,6 +84,7 @@ final class HotKeyManager {
         if status == noErr, let hotKeyRef {
             registeredRefs.append(hotKeyRef)
         } else {
+            fallbackActions.insert(action)
             NSLog("Failed to register hot key \(hotKey.displayText), status: \(status)")
         }
     }
@@ -87,6 +111,9 @@ final class HotKeyManager {
                 )
 
                 guard status == noErr else { return status }
+                guard hotKeyID.signature == OSType(UInt32("WTLS".fourCharCode)) else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 Task { @MainActor in
                     manager.handle(actionID: hotKeyID.id)
                 }
@@ -107,6 +134,8 @@ final class HotKeyManager {
             onScreenshot?()
         case .clipboardHistory:
             onClipboardHistory?()
+        case .dismissClipboardHistory:
+            onDismissClipboardHistory?()
         }
     }
 
@@ -140,12 +169,12 @@ final class HotKeyManager {
     @discardableResult
     private func handleFallback(event: NSEvent) -> Bool {
         guard let settings else { return false }
-        if event.matches(settings.screenshotHotKey) {
+        if fallbackActions.contains(.screenshot), event.matches(settings.screenshotHotKey) {
             NSLog("Screenshot fallback hot key triggered")
             onScreenshot?()
             return true
         }
-        if event.matches(settings.clipboardHistoryHotKey) {
+        if fallbackActions.contains(.clipboardHistory), event.matches(settings.clipboardHistoryHotKey) {
             NSLog("Clipboard fallback hot key triggered")
             onClipboardHistory?()
             return true
