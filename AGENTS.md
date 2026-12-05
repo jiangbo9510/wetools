@@ -1,18 +1,18 @@
-# Wetools Code Constraints
+# Mactools Code Constraints
 
 ## Global Naming Requirements
 
-1. The project name is `Wetools`.
-2. The app name is `Wetools`.
-3. The scheme name is `Wetools`.
-4. The default Xcode project is `Wetools.xcodeproj`.
-5. If `Wetools.xcworkspace` exists, prefer the workspace over the project.
-6. The app bundle is `Wetools.app`.
-7. The local development install path is `/Applications/Wetools Dev.app`.
-8. GitHub Release DMG files must use `Wetools-{version}.dmg`.
-9. Bundle ID examples must use `com.yourname.Wetools` and include a TODO note to replace it with a real value.
-10. Application Support data must be stored under `Wetools`.
-11. README, scripts, GitHub Actions, and Release bodies must not mention any old project name.
+1. The project name is `Mactools`.
+2. The app name is `Mactools`.
+3. The scheme name is `Mactools`.
+4. The default Xcode project is `Mactools.xcodeproj`.
+5. If `Mactools.xcworkspace` exists, prefer the workspace over the project.
+6. The app bundle is `Mactools.app`.
+7. The local development install path is `/Applications/Mactools Dev.app`.
+8. GitHub Release DMG files must use `Mactools-{version}.dmg`.
+9. Keep the existing bundle identifier stable for permissions and Keychain compatibility. New bundle ID examples must use `com.yourname.Mactools` with a TODO note to replace it with a real value.
+10. Application Support data must be stored under `Mactools`.
+11. Use the current product name in README, scripts, GitHub Actions, and Release bodies. The existing bundle identifier, legacy data migration, and unchanged GitHub URLs are compatibility exceptions.
 
 ## Code Quality Requirements
 

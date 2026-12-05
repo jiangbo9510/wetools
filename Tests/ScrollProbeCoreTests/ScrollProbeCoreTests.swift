@@ -5,8 +5,8 @@ import XCTest
 
 final class ScrollProbeCoreTests: XCTestCase {
     func testReplayLatestCapturedFailureDiagnostics() throws {
-        guard let replayPath = ProcessInfo.processInfo.environment["WETOOLS_REPLAY_DIR"] else {
-            throw XCTSkip("Set WETOOLS_REPLAY_DIR to run a real capture replay.")
+        guard let replayPath = ProcessInfo.processInfo.environment["MACTOOLS_REPLAY_DIR"] else {
+            throw XCTSkip("Set MACTOOLS_REPLAY_DIR to run a real capture replay.")
         }
         let temporaryRoot = URL(fileURLWithPath: NSTemporaryDirectory())
         let latest: URL
@@ -18,7 +18,7 @@ final class ScrollProbeCoreTests: XCTestCase {
                 includingPropertiesForKeys: [.contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             ).filter {
-                $0.lastPathComponent.hasPrefix("WetoolsScrollingCapture-")
+                $0.lastPathComponent.hasPrefix("MactoolsScrollingCapture-")
                     && FileManager.default.fileExists(
                         atPath: $0.appendingPathComponent("registration.log").path
                     )

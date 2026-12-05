@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "WetoolsDeveloperTools",
+    name: "MactoolsDeveloperTools",
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "ScrollProbeTest", targets: ["ScrollProbeTest"])
@@ -12,9 +12,11 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0")
     ],
     targets: [
+        .target(name: "AppStorageCore", path: "Mactools/Stores"),
+        .testTarget(name: "AppStorageCoreTests", dependencies: ["AppStorageCore"], path: "Tests/AppStorageCoreTests"),
         .target(
             name: "ScrollProbeCore",
-            path: "Wetools/Services",
+            path: "Mactools/Services",
             exclude: [
                 "KeychainService.swift",
                 "LLMClient.swift",

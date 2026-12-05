@@ -1,5 +1,6 @@
+# Keep the installed application's identifier stable across the product rename.
 BUNDLE_ID ?= com.yourname.Wetools
-DEV_INSTALL_PATH ?= /Applications/Wetools Dev.app
+DEV_INSTALL_PATH ?= /Applications/Mactools Dev.app
 
 .PHONY: run install test reset release-local
 

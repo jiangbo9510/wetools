@@ -2,7 +2,7 @@
 
 ## Snapzy Scrolling Capture Stitcher
 
-Wetools adapts the scrolling-capture stitching algorithm from Snapzy.
+Mactools adapts the scrolling-capture stitching algorithm from Snapzy.
 
 BSD 3-Clause License
 

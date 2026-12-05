@@ -3,19 +3,19 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DERIVED_DATA="$ROOT_DIR/build/DevDerivedData"
-SCHEME="${SCHEME:-Wetools}"
+SCHEME="${SCHEME:-Mactools}"
 CONFIGURATION="${1:-Debug}"
-APP_NAME="${APP_NAME:-Wetools}"
-# TODO: Replace com.yourname.Wetools with the real bundle identifier before release.
+APP_NAME="${APP_NAME:-Mactools}"
+# Preserve the installed app's identifier across the product rename.
 BUNDLE_ID="${BUNDLE_ID:-com.yourname.Wetools}"
 SIGNING_SCENARIO="${SIGNING_SCENARIO:-local-dev}"
 BUILT_APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME.app"
-INSTALL_APP="${INSTALL_APP:-/Applications/Wetools Dev.app}"
-ENTITLEMENTS="$ROOT_DIR/Wetools/Resources/Wetools.entitlements"
+INSTALL_APP="${INSTALL_APP:-/Applications/Mactools Dev.app}"
+ENTITLEMENTS="$ROOT_DIR/Mactools/Resources/Mactools.entitlements"
 
 find_xcode_container() {
-  local workspace="$ROOT_DIR/Wetools.xcworkspace"
-  local project="$ROOT_DIR/Wetools.xcodeproj"
+  local workspace="$ROOT_DIR/Mactools.xcworkspace"
+  local project="$ROOT_DIR/Mactools.xcodeproj"
 
   if [[ -d "$workspace" ]]; then
     echo "-workspace::$workspace"
@@ -27,16 +27,17 @@ find_xcode_container() {
     return
   fi
 
-  echo "No Wetools.xcworkspace or Wetools.xcodeproj found in $ROOT_DIR" >&2
+  echo "No Mactools.xcworkspace or Mactools.xcodeproj found in $ROOT_DIR" >&2
   exit 1
 }
 
 kill_running_app() {
-  osascript -e 'tell application "Wetools" to quit' >/dev/null 2>&1 || true
-  osascript -e 'tell application "Wetools Dev" to quit' >/dev/null 2>&1 || true
+  osascript -e "if application id \"$BUNDLE_ID\" is running then tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+  osascript -e 'tell application "Mactools" to quit' >/dev/null 2>&1 || true
+  osascript -e 'tell application "Mactools Dev" to quit' >/dev/null 2>&1 || true
   sleep 1
-  pkill -x "Wetools" >/dev/null 2>&1 || true
-  pkill -x "Wetools Dev" >/dev/null 2>&1 || true
+  pkill -x "Mactools" >/dev/null 2>&1 || true
+  pkill -x "Mactools Dev" >/dev/null 2>&1 || true
 }
 
 resolve_sign_identity() {
@@ -54,7 +55,7 @@ resolve_sign_identity() {
       ;;
     *)
       echo "Unknown SIGNING_SCENARIO: $SIGNING_SCENARIO" >&2
-      echo "Use local-dev for /Applications/Wetools Dev.app or github-release for ad-hoc DMG builds." >&2
+      echo "Use local-dev for /Applications/Mactools Dev.app or github-release for ad-hoc DMG builds." >&2
       exit 1
       ;;
   esac

@@ -1,8 +1,8 @@
-# Wetools Project Architecture
+# Mactools Project Architecture
 
 ## Project Overview
 
-Wetools is a native macOS menu bar productivity app built with Swift, SwiftUI, and AppKit. The current product surface focuses on screenshots, screen recording, clipboard history, permissions, localization, and AI/OCR configuration.
+Mactools is a native macOS menu bar productivity app built with Swift, SwiftUI, and AppKit. The current product surface focuses on screenshots, screen recording, clipboard history, permissions, localization, and AI/OCR configuration.
 
 The app is intentionally structured around small responsibility-specific types:
 
@@ -15,7 +15,7 @@ The app is intentionally structured around small responsibility-specific types:
 ## Runtime Shape
 
 ```text
-WetoolsApp
+MactoolsApp
 └── AppDelegate
     ├── AppSettings
     │   └── JSONFileStore<SettingsSnapshot>
@@ -33,12 +33,12 @@ WetoolsApp
         └── KeychainService
 ```
 
-`WetoolsApp` registers `AppDelegate` through `@NSApplicationDelegateAdaptor` and exposes an empty SwiftUI Settings scene because the real settings window is created and controlled by AppKit. `AppDelegate` sets the app activation policy to accessory mode, creates the `NSStatusItem`, registers global hotkeys, starts clipboard monitoring, and opens SwiftUI views inside AppKit windows or panels.
+`MactoolsApp` registers `AppDelegate` through `@NSApplicationDelegateAdaptor` and exposes an empty SwiftUI Settings scene because the real settings window is created and controlled by AppKit. `AppDelegate` sets the app activation policy to accessory mode, creates the `NSStatusItem`, registers global hotkeys, starts clipboard monitoring, and opens SwiftUI views inside AppKit windows or panels.
 
 ## Directory Layout
 
 ```text
-Wetools/
+Mactools/
 ├── App/
 ├── Core/
 ├── Localization/
@@ -52,7 +52,7 @@ Wetools/
 
 ### App
 
-`Wetools/App/WetoolsApp.swift` is the SwiftUI entry point. `Wetools/App/AppDelegate.swift` is the app shell and composition root. It constructs shared objects, wires callbacks, and presents windows:
+`Mactools/App/MactoolsApp.swift` is the SwiftUI entry point. `Mactools/App/AppDelegate.swift` is the app shell and composition root. It constructs shared objects, wires callbacks, and presents windows:
 
 - Settings window: `SettingsView`
 - Clipboard history panel: `ClipboardHistoryPanelView`
@@ -62,9 +62,9 @@ Broad business logic should remain out of `AppDelegate`; new features should be 
 
 ### Core
 
-`Wetools/Core/AppSettings.swift` is the observable source of user preferences. It stores screenshot and clipboard hotkeys, clipboard history size, launch-at-login flag, auto-paste flag, save directory, app language, and OCR language preference. Every published setting persists on change.
+`Mactools/Core/AppSettings.swift` is the observable source of user preferences. It stores screenshot and clipboard hotkeys, clipboard history size, launch-at-login flag, auto-paste flag, save directory, app language, and OCR language preference. Every published setting persists on change.
 
-`Wetools/Core/HotKey.swift` defines the serializable hotkey value types used by settings, views, and `HotKeyManager`. It wraps Carbon key codes and modifier flags while exposing user-facing display text.
+`Mactools/Core/HotKey.swift` defines the serializable hotkey value types used by settings, views, and `HotKeyManager`. It wraps Carbon key codes and modifier flags while exposing user-facing display text.
 
 ### Localization
 
@@ -98,14 +98,14 @@ Services are reusable lower-level operations.
 
 `LLMClient` defines the client protocol for chat, vision analysis, and connection tests. Current implementations include OpenAI-compatible providers, Ollama, and custom HTTP endpoints. Only OpenAI-compatible chat and provider connection tests have concrete behavior at this stage; unsupported methods throw explicit errors.
 
-`KeychainService` wraps generic password storage using the app bundle identifier as the Keychain service. The fallback bundle ID remains `com.yourname.Wetools` with a TODO to replace it before release.
+`KeychainService` wraps generic password storage using the app bundle identifier as the Keychain service. The existing identifier is retained across the product rename so installed permissions and Keychain entries can be reused.
 
 ### Stores
 
 `JSONFileStore<Value: Codable>` is the generic local persistence layer. It reads and writes pretty-printed sorted JSON under:
 
 ```text
-~/Library/Application Support/Wetools/
+~/Library/Application Support/Mactools/
 ```
 
 Current JSON files include settings, clipboard history, and LLM provider metadata.
@@ -137,7 +137,7 @@ Views may own temporary UI state, but persistence, permission checks, capture, r
 
 ### App Launch
 
-1. `WetoolsApp` creates `AppDelegate`.
+1. `MactoolsApp` creates `AppDelegate`.
 2. `AppDelegate.applicationDidFinishLaunching` switches the app to accessory mode.
 3. Notification authorization is requested.
 4. The menu bar item is configured.
@@ -183,7 +183,7 @@ Views may own temporary UI state, but persistence, permission checks, capture, r
 
 ## Permissions
 
-Wetools uses macOS privacy APIs directly:
+Mactools uses macOS privacy APIs directly:
 
 - Screen Recording: needed for ScreenCaptureKit screenshots and recording.
 - Accessibility: needed for simulated paste and scrolling screenshot automation.
@@ -194,20 +194,22 @@ Permission state is exposed by `PermissionManager` and surfaced in Settings.
 
 ## Local Data
 
-Local application data is intentionally kept under `Application Support/Wetools`.
+Local application data is intentionally kept under `Application Support/Mactools`.
+
+On upgrade, the storage layer copies the legacy data directory before the first read, preserving the original as a backup. Clipboard image paths are updated to the copied images. Existing data in the current directory is never overwritten by this migration.
 
 ```text
-~/Library/Application Support/Wetools/settings.json
-~/Library/Application Support/Wetools/clipboard-history.json
-~/Library/Application Support/Wetools/llm-providers.json
-~/Library/Application Support/Wetools/ClipboardImages/
+~/Library/Application Support/Mactools/settings.json
+~/Library/Application Support/Mactools/clipboard-history.json
+~/Library/Application Support/Mactools/llm-providers.json
+~/Library/Application Support/Mactools/ClipboardImages/
 ```
 
 API keys are not written to JSON; they are stored in macOS Keychain.
 
 ## Build and Run
 
-The default Xcode container is `Wetools.xcodeproj`. If `Wetools.xcworkspace` is added later, local scripts prefer it.
+The default Xcode container is `Mactools.xcodeproj`. If `Mactools.xcworkspace` is added later, local scripts prefer it.
 
 Common commands:
 
@@ -218,12 +220,12 @@ make test
 make reset
 ```
 
-`make run` builds Debug into `build/DevDerivedData`, ad-hoc signs the app, stops any running Wetools process, and opens the built app.
+`make run` builds Debug into `build/DevDerivedData`, ad-hoc signs the app, stops any running Mactools process, and opens the built app.
 
 `make install` installs the app to:
 
 ```text
-/Applications/Wetools Dev.app
+/Applications/Mactools Dev.app
 ```
 
 `make test` runs `xcodebuild test` when test targets exist, otherwise it falls back to `xcodebuild build`.
@@ -236,7 +238,7 @@ make reset
 - Scrolling screenshots are implemented as repeated captures with optional synthetic scroll events and image stitching; results depend on the target app and content stability.
 - Launch at login is present in settings but disabled in the UI.
 - Some LLM client methods are intentionally stubbed with `unsupportedProvider`.
-- The example bundle ID `com.yourname.Wetools` must be replaced before release.
+- The installed bundle identifier is intentionally retained for upgrade compatibility. A new distribution identity requires a separate permission and Keychain migration.
 
 ## Maintenance Rules
 

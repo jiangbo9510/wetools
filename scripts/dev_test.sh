@@ -3,12 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DERIVED_DATA="${DERIVED_DATA:-$ROOT_DIR/build/TestDerivedData}"
-SCHEME="${SCHEME:-Wetools}"
+SCHEME="${SCHEME:-Mactools}"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 
 find_xcode_container() {
-  local workspace="$ROOT_DIR/Wetools.xcworkspace"
-  local project="$ROOT_DIR/Wetools.xcodeproj"
+  local workspace="$ROOT_DIR/Mactools.xcworkspace"
+  local project="$ROOT_DIR/Mactools.xcodeproj"
 
   if [[ -d "$workspace" ]]; then
     echo "-workspace::$workspace"
@@ -20,7 +20,7 @@ find_xcode_container() {
     return
   fi
 
-  echo "No Wetools.xcworkspace or Wetools.xcodeproj found in $ROOT_DIR" >&2
+  echo "No Mactools.xcworkspace or Mactools.xcodeproj found in $ROOT_DIR" >&2
   exit 1
 }
 
